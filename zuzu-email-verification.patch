@@ -1,0 +1,1097 @@
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 3067885..be6c80e 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -30,6 +30,21 @@
+                 <action android:name="android.intent.action.MAIN" />
+                 <category android:name="android.intent.category.LAUNCHER" />
+             </intent-filter>
++            <!--
++              E-mail verification links (<PUBLIC_WEB_BASE_URL>/verify-email#token=…) open the app.
++              autoVerify: Android App Link; requires https://${zuzuWebHost}/.well-known/assetlinks.json
++              listing this applicationId and its signing certificate. Until then the link opens in the
++              browser (or the user enables it under App info > Open by default).
++            -->
++            <intent-filter android:autoVerify="true">
++                <action android:name="android.intent.action.VIEW" />
++                <category android:name="android.intent.category.DEFAULT" />
++                <category android:name="android.intent.category.BROWSABLE" />
++                <data
++                    android:scheme="https"
++                    android:host="${zuzuWebHost}"
++                    android:path="/verify-email" />
++            </intent-filter>
+         </activity>
+ 
+         <!--
+diff --git a/app/src/main/kotlin/com/example/zuzuvpn/MainActivity.kt b/app/src/main/kotlin/com/example/zuzuvpn/MainActivity.kt
+index 28fdda5..1267952 100644
+--- a/app/src/main/kotlin/com/example/zuzuvpn/MainActivity.kt
++++ b/app/src/main/kotlin/com/example/zuzuvpn/MainActivity.kt
+@@ -1,10 +1,12 @@
+ package com.example.zuzuvpn
+ 
++import android.content.Intent
+ import android.os.Bundle
+ import androidx.activity.ComponentActivity
+ import androidx.activity.compose.setContent
+ import androidx.activity.enableEdgeToEdge
+ import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
++import com.example.zuzuvpn.delivery.VerificationLink
+ import com.example.zuzuvpn.ui.ZuzuApp
+ import com.example.zuzuvpn.ui.splash.ZuzuSplashExit
+ import com.example.zuzuvpn.ui.theme.ZuzuTheme
+@@ -17,10 +19,30 @@ class MainActivity : ComponentActivity() {
+         enableEdgeToEdge()
+         super.onCreate(savedInstanceState)
+         splashScreen.setOnExitAnimationListener(ZuzuSplashExit::play)
++        // A recreated activity (rotation, process restore) gets the same intent again: handle it only once.
++        if (savedInstanceState == null) handleVerificationLink(intent)
+         setContent {
+             ZuzuTheme {
+                 ZuzuApp()
+             }
+         }
+     }
++
++    /** singleTop: a link opened while the app is in front arrives here. */
++    override fun onNewIntent(intent: Intent) {
++        super.onNewIntent(intent)
++        handleVerificationLink(intent)
++    }
++
++    /**
++     * Passes an opened e-mail verification link (App Link) to the account screen and removes it
++     * from the intent, so it is never processed twice. The URL and token are never logged.
++     */
++    private fun handleVerificationLink(intent: Intent?) {
++        if (intent?.action != Intent.ACTION_VIEW) return
++        val parsed = VerificationLink.parse(intent.dataString, BuildConfig.WEB_BASE_URL) ?: return
++        (application as ZuzuApplication).container.verificationLinks.offer(parsed)
++        intent.data = null
++        setIntent(intent)
++    }
+ }
+diff --git a/app/src/main/kotlin/com/example/zuzuvpn/ZuzuApplication.kt b/app/src/main/kotlin/com/example/zuzuvpn/ZuzuApplication.kt
+index e8bdeaf..b0e90b7 100644
+--- a/app/src/main/kotlin/com/example/zuzuvpn/ZuzuApplication.kt
++++ b/app/src/main/kotlin/com/example/zuzuvpn/ZuzuApplication.kt
+@@ -15,6 +15,7 @@ import com.example.zuzuvpn.delivery.DeviceInfo
+ import com.example.zuzuvpn.delivery.FileEnvelopeCache
+ import com.example.zuzuvpn.delivery.FileSessionStorage
+ import com.example.zuzuvpn.delivery.HttpsJsonClient
++import com.example.zuzuvpn.delivery.IncomingVerificationLinks
+ import com.example.zuzuvpn.delivery.SecureConfigProvider
+ import kotlinx.coroutines.launch
+ import com.example.zuzuvpn.data.servers.PreferencesServerSelection
+@@ -83,6 +84,9 @@ class AppContainer(app: Application) {
+         ),
+     ).also { appScope.launch { it.restore() } }
+ 
++    /** E-mail verification links opened from outside the app (App Links), waiting for the account screen. */
++    val verificationLinks = IncomingVerificationLinks()
++
+     private val controlPlane = ControlPlaneServerDataSource(
+         http = UrlConnectionHttpGetter(userAgent = userAgent),
+         endpoints = endpoints,
+diff --git a/app/src/main/kotlin/com/example/zuzuvpn/delivery/AccountManager.kt b/app/src/main/kotlin/com/example/zuzuvpn/delivery/AccountManager.kt
+index 0827f93..c8829e5 100644
+--- a/app/src/main/kotlin/com/example/zuzuvpn/delivery/AccountManager.kt
++++ b/app/src/main/kotlin/com/example/zuzuvpn/delivery/AccountManager.kt
+@@ -27,10 +27,33 @@ sealed interface SignInOutcome {
+     /** Device limit reached: the user may replace one of [devices] (needs the same credentials again). */
+     data class DeviceLimit(val limit: Int, val devices: List<RegisteredDevice>) : SignInOutcome
+ 
++    /**
++     * Registration accepted: a verification link was e-mailed. Nothing was stored and no device was
++     * enrolled; the account can sign in after the link is confirmed.
++     */
++    data object VerificationPending : SignInOutcome
++
++    /**
++     * 403 EMAIL_NOT_VERIFIED: the password was right but the address is not confirmed yet. The
++     * backend e-mails a new link with this answer (at most once a minute, 3 per hour).
++     */
++    data object EmailNotVerified : SignInOutcome
++
+     /** [code] is the backend's error code (e.g. INVALID_CREDENTIALS) or NETWORK / KEYSTORE. */
+     data class Failed(val code: String) : SignInOutcome
+ }
+ 
++/** Result of confirming an e-mailed verification link. */
++enum class EmailVerificationOutcome {
++    Verified,
++
++    /** Malformed, expired, already used or revoked (the backend does not distinguish them). */
++    InvalidLink,
++    RateLimited,
++    Network,
++    Failed,
++}
++
+ /** Information about this installation sent at enrollment. */
+ data class DeviceInfo(val label: String, val model: String?, val appVersion: String?)
+ 
+@@ -92,8 +115,48 @@ class AccountManager(
+     val currentKeys: DeviceKeys? get() = keys
+ 
+     // Sign-in work (Keystore key generation: RSA-3072 can take seconds on older phones) never runs on the main thread.
+-    suspend fun signIn(email: String, password: String, register: Boolean): SignInOutcome = withContext(Dispatchers.IO) {
+-        authenticate(email to password, signIn = { if (register) api.register(email, password) else api.login(email, password) }, retry = { api.login(email, password) })
++    suspend fun signIn(email: String, password: String, register: Boolean): SignInOutcome =
++        if (register) this.register(email, password) else withContext(Dispatchers.IO) {
++            authenticate(email to password, signIn = { api.login(email, password) }, retry = { api.login(email, password) })
++        }
++
++    /**
++     * Creates an account. With mandatory e-mail verification this only e-mails a link: no keys are
++     * created, nothing is stored and no device is enrolled ([SignInOutcome.VerificationPending]).
++     * A backend from before verification still answers with an enrollment token, which is enrolled
++     * exactly like a sign-in.
++     */
++    suspend fun register(email: String, password: String): SignInOutcome = withContext(Dispatchers.IO) {
++        val result = try {
++            api.register(email, password)
++        } catch (e: ApiFailure) {
++            return@withContext SignInOutcome.Failed(e.code)
++        } catch (e: NetworkFailure) {
++            return@withContext SignInOutcome.Failed("NETWORK")
++        }
++        when (result) {
++            RegisterResult.VerificationSent -> SignInOutcome.VerificationPending
++            is RegisterResult.SignedIn -> authenticate(email to password, signIn = { result.result }, retry = { api.login(email, password) })
++        }
++    }
++
++    /**
++     * Confirms an e-mail address with the token of a verification link. Does not sign in and does
++     * not touch the stored session. The token is never logged.
++     */
++    suspend fun confirmEmail(token: String): EmailVerificationOutcome = withContext(Dispatchers.IO) {
++        try {
++            api.verifyEmail(token)
++            EmailVerificationOutcome.Verified
++        } catch (e: ApiFailure) {
++            when {
++                e.code == "TOKEN_INVALID" || e.code == "BAD_REQUEST" -> EmailVerificationOutcome.InvalidLink
++                e.code == "TOO_MANY_REQUESTS" || e.status == 429 -> EmailVerificationOutcome.RateLimited
++                else -> EmailVerificationOutcome.Failed
++            }
++        } catch (e: NetworkFailure) {
++            EmailVerificationOutcome.Network
++        }
+     }
+ 
+     suspend fun signInWithGoogle(idToken: String): SignInOutcome = withContext(Dispatchers.IO) {
+@@ -139,6 +202,8 @@ class AccountManager(
+             if (e.code == "DEVICE_LIMIT_REACHED") {
+                 pendingCredentials = credentials
+                 SignInOutcome.DeviceLimit(e.data?.optInt("limit") ?: 0, AppApi.devicesOf(e))
++            } else if (e.code == "EMAIL_NOT_VERIFIED") {
++                SignInOutcome.EmailNotVerified
+             } else {
+                 SignInOutcome.Failed(e.code)
+             }
+diff --git a/app/src/main/kotlin/com/example/zuzuvpn/delivery/AppApi.kt b/app/src/main/kotlin/com/example/zuzuvpn/delivery/AppApi.kt
+index 52699eb..5fd696d 100644
+--- a/app/src/main/kotlin/com/example/zuzuvpn/delivery/AppApi.kt
++++ b/app/src/main/kotlin/com/example/zuzuvpn/delivery/AppApi.kt
+@@ -96,6 +96,15 @@ data class EnrollResult(val deviceId: String, val reattached: Boolean, val token
+ 
+ data class RegisteredDevice(val id: String, val label: String, val model: String?, val lastSeenAt: String?)
+ 
++/** Answer of POST /app/auth/register. */
++sealed interface RegisterResult {
++    /** 202 {"status":"verification_sent"}: a verification link was e-mailed; no credentials were issued. */
++    data object VerificationSent : RegisterResult
++
++    /** A backend from before mandatory e-mail verification (Phase II-D) answers with an enrollment token. */
++    data class SignedIn(val result: SignInResult) : RegisterResult
++}
++
+ /** Typed client for the customer endpoints of docs/api/app-api-v1.md. [root] ends with "/api/v1". */
+ class AppApi(private val root: String, private val http: JsonHttp) {
+     private val rootPath: String = URL(root).path.trimEnd('/')
+@@ -130,8 +139,27 @@ class AppApi(private val root: String, private val http: JsonHttp) {
+         return SignInResult(token, customer.getString("id"), customer.getString("email"), jti)
+     }
+ 
+-    suspend fun register(email: String, password: String): SignInResult =
+-        signIn(call("POST", "/app/auth/register", JSONObject().put("email", email).put("password", password)))
++    /**
++     * Creates an account. Since Phase II-D the backend answers 202 {"status":"verification_sent"} for
++     * every valid request (also for an address that already has an account) and issues no credentials.
++     */
++    suspend fun register(email: String, password: String): RegisterResult {
++        val o = call("POST", "/app/auth/register", JSONObject().put("email", email).put("password", password))
++        return when {
++            o?.optString("status") == "verification_sent" -> RegisterResult.VerificationSent
++            o != null && o.has("enrollmentToken") -> RegisterResult.SignedIn(signIn(o))
++            else -> throw ApiFailure(200, "INVALID_RESPONSE", null)
++        }
++    }
++
++    /**
++     * Confirms an e-mail address with the single-use token of the e-mailed link
++     * (POST /web/auth/verify-email: no CAPTCHA, protected by the token itself). 204 on success;
++     * 400 TOKEN_INVALID for invalid, expired, used or revoked links.
++     */
++    suspend fun verifyEmail(token: String) {
++        call("POST", "/web/auth/verify-email", JSONObject().put("token", token))
++    }
+ 
+     suspend fun login(email: String, password: String): SignInResult =
+         signIn(call("POST", "/app/auth/login", JSONObject().put("email", email).put("password", password)))
+diff --git a/app/src/main/kotlin/com/example/zuzuvpn/delivery/VerificationLink.kt b/app/src/main/kotlin/com/example/zuzuvpn/delivery/VerificationLink.kt
+new file mode 100644
+index 0000000..af513dd
+--- /dev/null
++++ b/app/src/main/kotlin/com/example/zuzuvpn/delivery/VerificationLink.kt
+@@ -0,0 +1,87 @@
++package com.example.zuzuvpn.delivery
++
++import kotlinx.coroutines.flow.MutableStateFlow
++import kotlinx.coroutines.flow.StateFlow
++import kotlinx.coroutines.flow.asStateFlow
++import java.net.URI
++import java.net.URISyntaxException
++import java.net.URLDecoder
++
++/**
++ * The e-mail verification link the backend sends:
++ *
++ *     <PUBLIC_WEB_BASE_URL>/verify-email#token=zev_<43 base64url characters>
++ *
++ * The token is in the URL fragment, so it is never sent to a web server by a browser. This
++ * parser only accepts the configured https origin and path; anything else is not a Zuzu link.
++ */
++object VerificationLink {
++    const val PATH = "/verify-email"
++    private val TOKEN = Regex("^zev_[A-Za-z0-9_-]{43}$")
++
++    /** What an opened link contains. Never carries more than the token. */
++    sealed interface Parsed {
++        data class Token(val value: String) : Parsed {
++            override fun toString() = "Token(<redacted>)"
++        }
++
++        /** A Zuzu verification link without a usable token (cut off, edited or missing). */
++        data object Malformed : Parsed
++    }
++
++    /**
++     * [link] is the full URL; [webBase] is the configured origin (e.g. https://api.gorabbit.net).
++     * Returns null when the URL is not a Zuzu verification link at all.
++     */
++    fun parse(link: String?, webBase: String): Parsed? {
++        if (link.isNullOrBlank()) return null
++        val uri = try {
++            URI(link.trim())
++        } catch (e: URISyntaxException) {
++            return null
++        }
++        val base = try {
++            URI(webBase)
++        } catch (e: URISyntaxException) {
++            return null
++        }
++        if (!uri.scheme.equals("https", ignoreCase = true)) return null
++        if (uri.host == null || !uri.host.equals(base.host, ignoreCase = true)) return null
++        if (uri.port != base.port) return null
++        if (uri.rawPath?.trimEnd('/') != PATH) return null
++        val fragment = uri.rawFragment ?: return Parsed.Malformed
++        val raw = fragment.split('&').firstNotNullOfOrNull { part ->
++            val eq = part.indexOf('=')
++            if (eq > 0 && part.substring(0, eq) == "token") part.substring(eq + 1) else null
++        } ?: return Parsed.Malformed
++        val token = try {
++            URLDecoder.decode(raw, "UTF-8")
++        } catch (e: IllegalArgumentException) {
++            return Parsed.Malformed
++        }
++        return if (TOKEN.matches(token)) Parsed.Token(token) else Parsed.Malformed
++    }
++}
++
++/**
++ * Hands a verification link opened by the system (App Link) from MainActivity to the account
++ * screen. Memory only; the screen takes it exactly once.
++ */
++class IncomingVerificationLinks {
++    private val mutable = MutableStateFlow<VerificationLink.Parsed?>(null)
++    val pending: StateFlow<VerificationLink.Parsed?> = mutable.asStateFlow()
++
++    fun offer(link: VerificationLink.Parsed) {
++        mutable.value = link
++    }
++
++    /** Returns the pending link and forgets it. */
++    fun take(): VerificationLink.Parsed? = mutable.getAndSetNull()
++
++    private fun MutableStateFlow<VerificationLink.Parsed?>.getAndSetNull(): VerificationLink.Parsed? {
++        while (true) {
++            val current = value ?: return null
++            if (compareAndSet(current, null)) return current
++        }
++    }
++}
+diff --git a/app/src/main/kotlin/com/example/zuzuvpn/ui/ZuzuApp.kt b/app/src/main/kotlin/com/example/zuzuvpn/ui/ZuzuApp.kt
+index dc747f9..3a4cd81 100644
+--- a/app/src/main/kotlin/com/example/zuzuvpn/ui/ZuzuApp.kt
++++ b/app/src/main/kotlin/com/example/zuzuvpn/ui/ZuzuApp.kt
+@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.union
+ import androidx.compose.foundation.layout.windowInsetsPadding
+ import androidx.compose.material3.Scaffold
+ import androidx.compose.runtime.Composable
++import androidx.compose.runtime.LaunchedEffect
+ import androidx.compose.runtime.getValue
+ import androidx.compose.runtime.mutableStateOf
+ import androidx.compose.runtime.saveable.rememberSaveable
+@@ -24,6 +25,7 @@ import androidx.compose.ui.graphics.Brush
+ import androidx.compose.ui.graphics.Color
+ import androidx.compose.ui.platform.LocalContext
+ import androidx.compose.ui.unit.dp
++import androidx.lifecycle.compose.collectAsStateWithLifecycle
+ import com.example.zuzuvpn.ZuzuApplication
+ import com.example.zuzuvpn.dev.DeveloperUi
+ import com.example.zuzuvpn.ui.home.HomeRoute
+@@ -45,10 +47,20 @@ private enum class SettingsPage { Main, Licenses, Developer, Account }
+  */
+ @Composable
+ fun ZuzuApp() {
+-    val developerUi: DeveloperUi? = (LocalContext.current.applicationContext as ZuzuApplication).container.developerTools.ui
++    val container = (LocalContext.current.applicationContext as ZuzuApplication).container
++    val developerUi: DeveloperUi? = container.developerTools.ui
+     var destination by rememberSaveable { mutableStateOf(ZuzuDestination.Home) }
+     var settingsPage by rememberSaveable { mutableStateOf(SettingsPage.Main) }
+ 
++    // An e-mail confirmation link opened the app: show the account screen, which confirms it.
++    val incomingLink by container.verificationLinks.pending.collectAsStateWithLifecycle()
++    LaunchedEffect(incomingLink) {
++        if (incomingLink != null) {
++            destination = ZuzuDestination.Settings
++            settingsPage = SettingsPage.Account
++        }
++    }
++
+     BackHandler(enabled = settingsPage != SettingsPage.Main) { settingsPage = SettingsPage.Main }
+     BackHandler(enabled = settingsPage == SettingsPage.Main && destination != ZuzuDestination.Home) {
+         destination = ZuzuDestination.Home
+diff --git a/app/src/main/kotlin/com/example/zuzuvpn/ui/account/AccountScreen.kt b/app/src/main/kotlin/com/example/zuzuvpn/ui/account/AccountScreen.kt
+index 32ffb29..54a58ae 100644
+--- a/app/src/main/kotlin/com/example/zuzuvpn/ui/account/AccountScreen.kt
++++ b/app/src/main/kotlin/com/example/zuzuvpn/ui/account/AccountScreen.kt
+@@ -1,5 +1,6 @@
+ package com.example.zuzuvpn.ui.account
+ 
++import android.os.SystemClock
+ import androidx.compose.foundation.layout.Arrangement
+ import androidx.compose.foundation.layout.Column
+ import androidx.compose.foundation.layout.Row
+@@ -18,6 +19,7 @@ import androidx.compose.material3.ButtonDefaults
+ import androidx.compose.material3.Icon
+ import androidx.compose.material3.IconButton
+ import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.OutlinedButton
+ import androidx.compose.material3.OutlinedTextField
+ import androidx.compose.material3.OutlinedTextFieldDefaults
+ import androidx.compose.material3.Text
+@@ -41,8 +43,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
+ import androidx.lifecycle.viewmodel.compose.viewModel
+ import com.example.zuzuvpn.R
+ import com.example.zuzuvpn.delivery.AccountState
++import com.example.zuzuvpn.delivery.EmailVerificationOutcome
+ import com.example.zuzuvpn.delivery.SignOutReason
+ import com.example.zuzuvpn.ui.theme.ZuzuColors
++import kotlinx.coroutines.delay
+ 
+ /** Sign in / create account. Device enrollment happens automatically after a successful sign-in. */
+ @Composable
+@@ -54,8 +58,19 @@ fun AccountScreen(onBack: () -> Unit, viewModel: AccountViewModel = viewModel())
+     // Not saveable: the password is never written to saved instance state.
+     var password by androidx.compose.runtime.remember { mutableStateOf("") }
+ 
+-    // Signed in (enrollment done): return to Settings.
+-    LaunchedEffect(state) { if (state is AccountState.SignedIn) onBack() }
++    // Signed in (enrollment done): return to Settings. Not while an opened confirmation link is shown.
++    LaunchedEffect(state, form.stage) { if (state is AccountState.SignedIn && form.stage == AccountStage.Form) onBack() }
++    // After registration or an unconfirmed sign-in, the way back leads to "Sign in", not "Create account".
++    LaunchedEffect(form.stage) { if (form.stage is AccountStage.VerificationPending) register = false }
++
++    // A confirmation link that opened the app (ZuzuApp navigated here): confirm it now.
++    val incomingLink by viewModel.incomingLink.collectAsStateWithLifecycle()
++    LaunchedEffect(incomingLink) { if (incomingLink != null) viewModel.takeIncomingLink() }
++
++    if (form.stage != AccountStage.Form) {
++        VerificationContent(form, onBack = onBack, viewModel = viewModel)
++        return
++    }
+ 
+     Column(
+         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 16.dp),
+@@ -151,6 +166,7 @@ private fun endedText(reason: SignOutReason?): Int? = when (reason) {
+ 
+ private fun errorText(code: String): Int = when (code) {
+     "INVALID_CREDENTIALS" -> R.string.account_error_invalid_credentials
++    "EMAIL_NOT_VERIFIED" -> R.string.account_verify_still_pending
+     "EMAIL_IN_USE" -> R.string.account_error_email_in_use
+     "WEAK_PASSWORD", "BAD_REQUEST" -> R.string.account_error_weak_password
+     "ACCOUNT_DISABLED" -> R.string.account_error_disabled
+@@ -159,3 +175,116 @@ private fun errorText(code: String): Int = when (code) {
+     "KEYSTORE" -> R.string.account_error_keystore
+     else -> R.string.account_error_generic
+ }
++
++/** Confirmation-link states: link sent, link being checked, link result. */
++@Composable
++private fun VerificationContent(form: AccountFormState, onBack: () -> Unit, viewModel: AccountViewModel) {
++    Column(
++        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 16.dp),
++        horizontalAlignment = Alignment.CenterHorizontally,
++    ) {
++        Column(Modifier.widthIn(max = 480.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
++            val title = when (val stage = form.stage) {
++                is AccountStage.VerificationResult -> if (stage.outcome == EmailVerificationOutcome.Verified) R.string.account_verified_title else R.string.account_verify_failed_title
++                else -> R.string.account_verify_title
++            }
++            Row(verticalAlignment = Alignment.CenterVertically) {
++                IconButton(onClick = onBack) {
++                    Icon(painterResource(R.drawable.ic_arrow_back), contentDescription = null, tint = ZuzuColors.TextSecondary)
++                }
++                Text(stringResource(title), style = MaterialTheme.typography.headlineSmall, color = MaterialTheme.colorScheme.onBackground)
++            }
++            when (val stage = form.stage) {
++                is AccountStage.VerificationPending -> PendingContent(stage, form, viewModel)
++                AccountStage.Verifying -> Text(stringResource(R.string.account_verifying), style = MaterialTheme.typography.bodyLarge)
++                is AccountStage.VerificationResult -> ResultContent(stage.outcome, form, viewModel)
++                AccountStage.Form -> Unit
++            }
++        }
++    }
++}
++
++@Composable
++private fun PendingContent(stage: AccountStage.VerificationPending, form: AccountFormState, viewModel: AccountViewModel) {
++    val body = when {
++        stage.afterSignIn && stage.email != null -> stringResource(R.string.account_verify_required_body, stage.email)
++        stage.email != null -> stringResource(R.string.account_verify_sent_body, stage.email)
++        else -> stringResource(R.string.account_verify_sent_body_no_email)
++    }
++    Text(body, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onBackground)
++    Text(stringResource(R.string.account_verify_spam_hint), style = MaterialTheme.typography.bodySmall, color = ZuzuColors.TextMuted)
++
++    val notice = when (stage.notice) {
++        VerifyNotice.Resent -> R.string.account_verify_resent
++        VerifyNotice.StillPending -> R.string.account_verify_still_pending
++        VerifyNotice.PasswordNeeded -> R.string.account_verify_password_needed
++        VerifyNotice.PastedLinkInvalid -> R.string.account_verify_paste_invalid
++        null -> null
++    }
++    notice?.let { Text(stringResource(it), color = ZuzuColors.Warning, style = MaterialTheme.typography.bodyMedium) }
++    form.error?.let { Text(stringResource(errorText(it)), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium) }
++
++    Button(
++        onClick = viewModel::continueAfterConfirming,
++        enabled = !form.busy,
++        colors = ButtonDefaults.buttonColors(containerColor = ZuzuColors.ElectricBlue),
++        modifier = Modifier.fillMaxWidth().height(48.dp),
++    ) {
++        Text(stringResource(if (form.busy) R.string.account_working else R.string.account_verify_continue))
++    }
++
++    // Seconds until the backend allows another verification e-mail (it sends at most one a minute).
++    var remaining by androidx.compose.runtime.remember { mutableStateOf(0L) }
++    LaunchedEffect(form.resendAvailableAt) {
++        while (true) {
++            remaining = ((form.resendAvailableAt - SystemClock.elapsedRealtime()) / 1000).coerceAtLeast(0)
++            if (remaining == 0L) break
++            delay(1000)
++        }
++    }
++    OutlinedButton(
++        onClick = viewModel::resendLink,
++        enabled = !form.busy && remaining == 0L,
++        modifier = Modifier.fillMaxWidth().height(48.dp),
++    ) {
++        Text(if (remaining > 0) stringResource(R.string.account_verify_resend_wait, remaining.toInt()) else stringResource(R.string.account_verify_resend))
++    }
++
++    // When the link opened in the browser instead of the app: paste it here.
++    var pasted by androidx.compose.runtime.remember { mutableStateOf("") }
++    OutlinedTextField(
++        value = pasted,
++        onValueChange = { pasted = it },
++        label = { Text(stringResource(R.string.account_verify_paste_label)) },
++        singleLine = true,
++        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done),
++        modifier = Modifier.fillMaxWidth(),
++    )
++    TextButton(onClick = { viewModel.confirmPastedLink(pasted); pasted = "" }, enabled = !form.busy && pasted.isNotBlank()) {
++        Text(stringResource(R.string.account_verify_paste_action), color = ZuzuColors.ElectricBlueBright)
++    }
++    TextButton(onClick = viewModel::backToForm, enabled = !form.busy) {
++        Text(stringResource(R.string.account_verify_back), color = ZuzuColors.ElectricBlueBright)
++    }
++}
++
++@Composable
++private fun ResultContent(outcome: EmailVerificationOutcome, form: AccountFormState, viewModel: AccountViewModel) {
++    val body = when (outcome) {
++        EmailVerificationOutcome.Verified -> R.string.account_verified_body
++        EmailVerificationOutcome.InvalidLink -> R.string.account_verify_invalid_body
++        EmailVerificationOutcome.Network -> R.string.account_verify_network_body
++        EmailVerificationOutcome.RateLimited -> R.string.account_verify_rate_limited_body
++        EmailVerificationOutcome.Failed -> R.string.account_verify_error_body
++    }
++    Text(stringResource(body), style = MaterialTheme.typography.bodyLarge, color = if (outcome == EmailVerificationOutcome.Verified) MaterialTheme.colorScheme.onBackground else ZuzuColors.Warning)
++    form.error?.let { Text(stringResource(errorText(it)), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium) }
++    Button(
++        onClick = if (outcome == EmailVerificationOutcome.Verified) viewModel::signInAfterVerification else viewModel::backToForm,
++        enabled = !form.busy,
++        colors = ButtonDefaults.buttonColors(containerColor = ZuzuColors.ElectricBlue),
++        modifier = Modifier.fillMaxWidth().height(48.dp),
++    ) {
++        Text(stringResource(if (form.busy) R.string.account_working else if (outcome == EmailVerificationOutcome.Verified) R.string.account_sign_in else R.string.account_verify_back))
++    }
++}
+diff --git a/app/src/main/kotlin/com/example/zuzuvpn/ui/account/AccountViewModel.kt b/app/src/main/kotlin/com/example/zuzuvpn/ui/account/AccountViewModel.kt
+index 445587c..6fe856c 100644
+--- a/app/src/main/kotlin/com/example/zuzuvpn/ui/account/AccountViewModel.kt
++++ b/app/src/main/kotlin/com/example/zuzuvpn/ui/account/AccountViewModel.kt
+@@ -1,42 +1,117 @@
+ package com.example.zuzuvpn.ui.account
+ 
+ import android.app.Application
++import android.os.SystemClock
+ import androidx.lifecycle.AndroidViewModel
+ import androidx.lifecycle.viewModelScope
++import com.example.zuzuvpn.BuildConfig
+ import com.example.zuzuvpn.ZuzuApplication
+ import com.example.zuzuvpn.delivery.AccountState
++import com.example.zuzuvpn.delivery.EmailVerificationOutcome
+ import com.example.zuzuvpn.delivery.RegisteredDevice
+ import com.example.zuzuvpn.delivery.SignInOutcome
++import com.example.zuzuvpn.delivery.VerificationLink
+ import kotlinx.coroutines.flow.MutableStateFlow
+ import kotlinx.coroutines.flow.StateFlow
+ import kotlinx.coroutines.flow.asStateFlow
+ import kotlinx.coroutines.flow.update
+ import kotlinx.coroutines.launch
+ 
++/** Which part of the account flow is shown. */
++sealed interface AccountStage {
++    /** Sign-in / create-account form. */
++    data object Form : AccountStage
++
++    /**
++     * A confirmation link was e-mailed: right after registration ([afterSignIn] false) or because a
++     * sign-in answered EMAIL_NOT_VERIFIED ([afterSignIn] true). [email] is what the user typed.
++     */
++    data class VerificationPending(val email: String?, val afterSignIn: Boolean, val notice: VerifyNotice? = null) : AccountStage {
++        override fun toString() = "VerificationPending(afterSignIn=$afterSignIn, notice=$notice)"
++    }
++
++    /** An opened confirmation link is being checked with the backend. */
++    data object Verifying : AccountStage
++
++    /** The backend's answer for an opened link (never assumed: only [EmailVerificationOutcome.Verified] is success). */
++    data class VerificationResult(val outcome: EmailVerificationOutcome) : AccountStage
++}
++
++enum class VerifyNotice { Resent, StillPending, PasswordNeeded, PastedLinkInvalid }
++
+ data class AccountFormState(
+     val busy: Boolean = false,
+     /** Backend error code (e.g. INVALID_CREDENTIALS) or NETWORK / KEYSTORE; mapped to text by the screen. */
+     val error: String? = null,
+     val limit: Int = 0,
+     val limitDevices: List<RegisteredDevice> = emptyList(),
++    val stage: AccountStage = AccountStage.Form,
++    /** SystemClock.elapsedRealtime() before which "send a new link" stays disabled. */
++    val resendAvailableAt: Long = 0,
+ )
+ 
+ class AccountViewModel(application: Application) : AndroidViewModel(application) {
+-    private val account = (application as ZuzuApplication).container.account
++    private val container = (application as ZuzuApplication).container
++    private val account = container.account
+     val state: StateFlow<AccountState> = account.state
+ 
+     private val form = MutableStateFlow(AccountFormState())
+     val formState: StateFlow<AccountFormState> = form.asStateFlow()
+ 
+-    fun signIn(email: String, password: String, register: Boolean) = run { account.signIn(email.trim(), password, register) }
++    /**
++     * The password typed for a registration or sign-in that is waiting for e-mail confirmation, kept
++     * in memory only so "send a new link" and "sign in" work without typing it again (the backend
++     * e-mails a new link when a correct password meets an unconfirmed address). Never saved.
++     */
++    private var pending: Pair<String, String>? = null
++
++    /** A confirmation link opened from outside the app (App Link) and not yet taken. */
++    val incomingLink: StateFlow<VerificationLink.Parsed?> = container.verificationLinks.pending
++
++    /** Takes the opened link (exactly once) and confirms it. Called while the account screen is shown. */
++    fun takeIncomingLink() {
++        container.verificationLinks.take()?.let(::confirm)
++    }
++
++    fun signIn(email: String, password: String, register: Boolean) {
++        val trimmed = email.trim()
++        run(trimmed, password, Origin.Form) { account.signIn(trimmed, password, register) }
++    }
+ 
+-    fun replace(device: RegisteredDevice) = run { account.replaceDevice(device.id) }
++    fun replace(device: RegisteredDevice) = run(null, null, Origin.Form) { account.replaceDevice(device.id) }
+ 
+     fun cancelReplace() {
+         account.abandonPendingSignIn()
+         form.value = AccountFormState()
+     }
+ 
++    /** "Send a new link": a sign-in with the remembered credentials; the backend re-sends on EMAIL_NOT_VERIFIED. */
++    fun resendLink() {
++        if (SystemClock.elapsedRealtime() < form.value.resendAvailableAt) return
++        retryPending(Origin.Resend)
++    }
++
++    /** "I've confirmed it, sign in". */
++    fun continueAfterConfirming() = retryPending(Origin.Continue)
++
++    /** After a confirmed link: sign in directly if the password is still known, otherwise show the form. */
++    fun signInAfterVerification() {
++        if (pending != null) retryPending(Origin.Continue) else backToForm()
++    }
++
++    /** A link pasted from the e-mail (when it did not open the app by itself). */
++    fun confirmPastedLink(text: String) {
++        when (val parsed = VerificationLink.parse(text, BuildConfig.WEB_BASE_URL)) {
++            null -> setPendingNotice(VerifyNotice.PastedLinkInvalid)
++            else -> confirm(parsed)
++        }
++    }
++
++    fun backToForm() {
++        pending = null
++        form.value = AccountFormState()
++    }
++
+     fun signOut() {
+         viewModelScope.launch {
+             form.update { it.copy(busy = true) }
+@@ -45,20 +120,83 @@ class AccountViewModel(application: Application) : AndroidViewModel(application)
+         }
+     }
+ 
+-    /** Credentials remembered for a device-limit replacement never outlive this screen. */
++    /** Credentials remembered for a device-limit replacement or a pending confirmation never outlive this screen. */
+     override fun onCleared() {
++        pending = null
+         account.abandonPendingSignIn()
+     }
+ 
+-    private fun run(block: suspend () -> SignInOutcome) {
++    private fun retryPending(origin: Origin) {
++        val credentials = pending
++        if (credentials == null) {
++            setPendingNotice(VerifyNotice.PasswordNeeded)
++            return
++        }
++        run(credentials.first, credentials.second, origin) { account.signIn(credentials.first, credentials.second, register = false) }
++    }
++
++    private fun setPendingNotice(notice: VerifyNotice) {
++        form.update { current ->
++            val stage = current.stage as? AccountStage.VerificationPending ?: AccountStage.VerificationPending(pending?.first, afterSignIn = true)
++            current.copy(stage = stage.copy(notice = notice), error = null)
++        }
++    }
++
++    /** Checks a link with the backend. A link takes priority over whatever the screen was showing. */
++    private fun confirm(link: VerificationLink.Parsed) {
++        when (link) {
++            VerificationLink.Parsed.Malformed -> form.value = AccountFormState(stage = AccountStage.VerificationResult(EmailVerificationOutcome.InvalidLink))
++            is VerificationLink.Parsed.Token -> viewModelScope.launch {
++                form.value = AccountFormState(busy = true, stage = AccountStage.Verifying)
++                val outcome = account.confirmEmail(link.value)
++                form.value = AccountFormState(stage = AccountStage.VerificationResult(outcome))
++            }
++        }
++    }
++
++    private enum class Origin { Form, Resend, Continue }
++
++    private fun run(email: String?, password: String?, origin: Origin, block: suspend () -> SignInOutcome) {
+         if (form.value.busy) return
+         viewModelScope.launch {
++            val before = form.value
+             form.update { it.copy(busy = true, error = null) }
+-            form.value = when (val outcome = block()) {
+-                SignInOutcome.Success -> AccountFormState()
++            val outcome = block()
++            val cooldown = SystemClock.elapsedRealtime() + RESEND_INTERVAL_MS
++            form.value = when (outcome) {
++                SignInOutcome.Success -> {
++                    pending = null
++                    AccountFormState()
++                }
+                 is SignInOutcome.DeviceLimit -> AccountFormState(limit = outcome.limit, limitDevices = outcome.devices)
+-                is SignInOutcome.Failed -> AccountFormState(error = outcome.code)
++                SignInOutcome.VerificationPending -> {
++                    if (email != null && password != null) pending = email to password
++                    AccountFormState(stage = AccountStage.VerificationPending(email, afterSignIn = false), resendAvailableAt = cooldown)
++                }
++                SignInOutcome.EmailNotVerified -> {
++                    if (email != null && password != null) pending = email to password
++                    val notice = when (origin) {
++                        Origin.Form -> null
++                        Origin.Resend -> VerifyNotice.Resent
++                        Origin.Continue -> VerifyNotice.StillPending
++                    }
++                    // A retry from the confirmation screen keeps its wording (registered vs. blocked at sign-in).
++                    val afterSignIn = origin == Origin.Form || (before.stage as? AccountStage.VerificationPending)?.afterSignIn ?: true
++                    AccountFormState(stage = AccountStage.VerificationPending(email, afterSignIn, notice), resendAvailableAt = cooldown)
++                }
++                is SignInOutcome.Failed ->
++                    if (origin == Origin.Form) {
++                        AccountFormState(error = outcome.code)
++                    } else {
++                        // Stay on the confirmation screen and show why the retry failed.
++                        before.copy(busy = false, error = outcome.code)
++                    }
+             }
+         }
+     }
++
++    private companion object {
++        /** The backend sends at most one verification e-mail per minute per account. */
++        const val RESEND_INTERVAL_MS = 60_000L
++    }
+ }
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 1b96921..876855a 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -133,6 +133,31 @@
+     <string name="account_error_network">Zuzu can\'t be reached. Check your connection.</string>
+     <string name="account_error_keystore">This phone\'s secure key storage is not available.</string>
+     <string name="account_error_generic">Sign-in failed. Please try again.</string>
++
++    <!-- Account: e-mail verification -->
++    <string name="account_verify_title">Confirm your e-mail</string>
++    <string name="account_verify_sent_body">We sent a confirmation link to %1$s. Open it on this phone to finish creating your account, then sign in.</string>
++    <string name="account_verify_sent_body_no_email">We sent you a confirmation link. Open it on this phone to finish creating your account, then sign in.</string>
++    <string name="account_verify_required_body">Your e-mail address %1$s is not confirmed yet. We sent you a new confirmation link. Open it on this phone, then sign in.</string>
++    <string name="account_verify_spam_hint">Can't find it? Check your spam folder. The link works once and expires.</string>
++    <string name="account_verify_continue">I've confirmed it, sign in</string>
++    <string name="account_verify_resend">Send a new link</string>
++    <string name="account_verify_resend_wait">Send a new link (%1$d s)</string>
++    <string name="account_verify_resent">If a new link was due, it is on its way. We send at most one a minute and three an hour.</string>
++    <string name="account_verify_still_pending">Your e-mail is not confirmed yet. Open the newest link we sent you.</string>
++    <string name="account_verify_password_needed">Sign in again with your password to send a new link.</string>
++    <string name="account_verify_back">Back to sign in</string>
++    <string name="account_verify_paste_label">Or paste the link from the e-mail</string>
++    <string name="account_verify_paste_action">Confirm link</string>
++    <string name="account_verify_paste_invalid">That is not a Zuzu confirmation link.</string>
++    <string name="account_verifying">Confirming your e-mail…</string>
++    <string name="account_verified_title">E-mail confirmed</string>
++    <string name="account_verified_body">Your e-mail address is confirmed. You can sign in now.</string>
++    <string name="account_verify_failed_title">Link not valid</string>
++    <string name="account_verify_invalid_body">This confirmation link is invalid, has expired or was already used. Sign in to get a new one.</string>
++    <string name="account_verify_network_body">Zuzu can't be reached, so the link was not confirmed. Check your connection and open the link again.</string>
++    <string name="account_verify_rate_limited_body">Too many attempts. Wait a few minutes and open the link again.</string>
++    <string name="account_verify_error_body">The link could not be confirmed right now. Please try again later.</string>
+     <string name="location_development_tag">Development</string>
+     <string name="location_development_subtitle">Development test server</string>
+ 
+diff --git a/app/src/test/kotlin/com/example/zuzuvpn/AppIdentityTest.kt b/app/src/test/kotlin/com/example/zuzuvpn/AppIdentityTest.kt
+new file mode 100644
+index 0000000..068b976
+--- /dev/null
++++ b/app/src/test/kotlin/com/example/zuzuvpn/AppIdentityTest.kt
+@@ -0,0 +1,24 @@
++package com.example.zuzuvpn
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++/** Release identity of the app (gradle.properties: appPackageName, appVersionCode, appVersionName). */
++class AppIdentityTest {
++    private val debug = BuildConfig.BUILD_TYPE == "debug"
++
++    @Test fun `application id is the production id`() {
++        assertEquals(if (debug) "net.gorabbit.zuzu.debug" else "net.gorabbit.zuzu", BuildConfig.APPLICATION_ID)
++    }
++
++    @Test fun `version is 0_1_0 with code 1`() {
++        assertEquals(1, BuildConfig.VERSION_CODE)
++        assertEquals(if (debug) "0.1.0-debug" else "0.1.0", BuildConfig.VERSION_NAME)
++    }
++
++    @Test fun `e-mailed links and the API use https`() {
++        assertTrue(BuildConfig.WEB_BASE_URL.startsWith("https://"))
++        assertTrue(BuildConfig.API_BASE_URL.startsWith("https://"))
++    }
++}
+diff --git a/app/src/test/kotlin/com/example/zuzuvpn/delivery/AccountFlowTest.kt b/app/src/test/kotlin/com/example/zuzuvpn/delivery/AccountFlowTest.kt
+index e854c21..18c03df 100644
+--- a/app/src/test/kotlin/com/example/zuzuvpn/delivery/AccountFlowTest.kt
++++ b/app/src/test/kotlin/com/example/zuzuvpn/delivery/AccountFlowTest.kt
+@@ -327,4 +327,103 @@ class AccountFlowTest {
+         assertEquals(ConfigResolution.SignInRequired, provider().resolve(serverId, "Paris"))
+         assertNotEquals(0, backend.sent.size)
+     }
++
++    // --- E-mail verification (Phase II-D backend) ---
++
++    private val verificationSent = { HttpResult(202, JSONObject().put("status", "verification_sent").toString()) }
++
++    @Test fun `registration answers verification pending without signing in or enrolling`() = runBlocking {
++        backend.on("/app/auth/register", verificationSent)
++        assertEquals(SignInOutcome.VerificationPending, account.signIn("ana@example.test", "correct horse battery", register = true))
++        val request = backend.sent.single()
++        assertTrue(request.url.endsWith("/app/auth/register"))
++        assertEquals("ana@example.test", JSONObject(String(request.body!!)).getString("email"))
++        // No device keys, no stored session, no enrollment and no access token.
++        assertEquals(0, keyStore.created)
++        assertNull(keyStore.keys)
++        assertNull(storage.value)
++        assertNull(account.deviceId)
++        assertFalse(account.state.value is AccountState.SignedIn)
++        assertTrue(backend.sent.none { it.url.endsWith("/app/devices") })
++    }
++
++    @Test fun `registration with an unexpected answer is not treated as success`() = runBlocking {
++        backend.on("/app/auth/register", { HttpResult(202, "") }, { HttpResult(202, JSONObject().put("status", "something_else").toString()) })
++        assertEquals(SignInOutcome.Failed("INVALID_RESPONSE"), account.signIn("ana@example.test", "correct horse battery", register = true))
++        assertEquals(SignInOutcome.Failed("INVALID_RESPONSE"), account.signIn("ana@example.test", "correct horse battery", register = true))
++        assertNull(storage.value)
++        assertEquals(0, keyStore.created)
++    }
++
++    @Test fun `registration errors keep their codes`() = runBlocking {
++        backend.on("/app/auth/register", err(400, "WEAK_PASSWORD"), err(429, "TOO_MANY_REQUESTS"))
++        assertEquals(SignInOutcome.Failed("WEAK_PASSWORD"), account.signIn("ana@example.test", "short", register = true))
++        assertEquals(SignInOutcome.Failed("TOO_MANY_REQUESTS"), account.signIn("ana@example.test", "correct horse battery", register = true))
++        backend.offline = true
++        assertEquals(SignInOutcome.Failed("NETWORK"), account.signIn("ana@example.test", "correct horse battery", register = true))
++        assertNull(storage.value)
++    }
++
++    @Test fun `a backend from before verification still enrolls after registration`() = runBlocking {
++        backend.on("/app/auth/register", ok(signInBody()))
++        backend.on("/app/devices", ok(enrolled(Vectors.keysOf(vector))))
++        assertEquals(SignInOutcome.Success, account.signIn("ana@example.test", "correct horse battery", register = true))
++        assertEquals(AccountState.SignedIn("ana@example.test", vectorDeviceId), account.state.value)
++    }
++
++    @Test fun `an unconfirmed address is reported as such, not as wrong credentials`() = runBlocking {
++        backend.on("/app/auth/login", err(403, "EMAIL_NOT_VERIFIED"))
++        val outcome = account.signIn("ana@example.test", "correct horse battery", register = false)
++        assertEquals(SignInOutcome.EmailNotVerified, outcome)
++        assertNotEquals(SignInOutcome.Failed("INVALID_CREDENTIALS"), outcome)
++        assertEquals(0, keyStore.created)
++        assertNull(storage.value)
++        assertTrue(backend.sent.none { it.url.endsWith("/app/devices") })
++    }
++
++    @Test fun `other sign-in failures are unchanged`() = runBlocking {
++        backend.on("/app/auth/login", err(403, "ACCOUNT_DISABLED"), err(429, "TOO_MANY_REQUESTS"))
++        assertEquals(SignInOutcome.Failed("ACCOUNT_DISABLED"), account.signIn("ana@example.test", "correct horse battery", false))
++        assertEquals(SignInOutcome.Failed("TOO_MANY_REQUESTS"), account.signIn("ana@example.test", "correct horse battery", false))
++    }
++
++    @Test fun `confirming a link calls the backend and reports only its answer`() = runBlocking {
++        val token = "zev_" + "A".repeat(43)
++        backend.on("/web/auth/verify-email", { HttpResult(204, "") })
++        assertEquals(EmailVerificationOutcome.Verified, account.confirmEmail(token))
++        val request = backend.sent.single()
++        assertEquals("POST", request.method)
++        assertEquals(token, JSONObject(String(request.body!!)).getString("token"))
++        // Confirming does not sign in.
++        assertNull(storage.value)
++        assertFalse(account.state.value is AccountState.SignedIn)
++    }
++
++    @Test fun `invalid, expired, used, throttled and failed confirmations are distinguished from success`() = runBlocking {
++        val token = "zev_" + "B".repeat(43)
++        backend.on(
++            "/web/auth/verify-email",
++            err(400, "TOKEN_INVALID"),
++            err(400, "BAD_REQUEST"),
++            err(429, "TOO_MANY_REQUESTS"),
++            err(500, "INTERNAL_ERROR"),
++            { HttpResult(200, "not json") },
++        )
++        assertEquals(EmailVerificationOutcome.InvalidLink, account.confirmEmail(token))
++        assertEquals(EmailVerificationOutcome.InvalidLink, account.confirmEmail(token))
++        assertEquals(EmailVerificationOutcome.RateLimited, account.confirmEmail(token))
++        assertEquals(EmailVerificationOutcome.Failed, account.confirmEmail(token))
++        assertEquals(EmailVerificationOutcome.Failed, account.confirmEmail(token))
++        backend.offline = true
++        assertEquals(EmailVerificationOutcome.Network, account.confirmEmail(token))
++    }
++
++    @Test fun `a signed-in session is untouched by confirming a link`() = runBlocking {
++        signedIn()
++        val before = storage.value
++        backend.on("/web/auth/verify-email", err(400, "TOKEN_INVALID"))
++        assertEquals(EmailVerificationOutcome.InvalidLink, account.confirmEmail("zev_" + "C".repeat(43)))
++        assertEquals(before, storage.value)
++        assertEquals(AccountState.SignedIn("ana@example.test", vectorDeviceId), account.state.value)
++    }
+ }
+diff --git a/app/src/test/kotlin/com/example/zuzuvpn/delivery/VerificationLinkTest.kt b/app/src/test/kotlin/com/example/zuzuvpn/delivery/VerificationLinkTest.kt
+new file mode 100644
+index 0000000..ce3fe0c
+--- /dev/null
++++ b/app/src/test/kotlin/com/example/zuzuvpn/delivery/VerificationLinkTest.kt
+@@ -0,0 +1,62 @@
++package com.example.zuzuvpn.delivery
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Test
++
++class VerificationLinkTest {
++    private val base = "https://api.gorabbit.net"
++    private val token = "zev_" + "a1B2-_".repeat(7) + "x"
++
++    private fun parse(link: String?) = VerificationLink.parse(link, base)
++
++    @Test fun `the backend's link yields its token`() {
++        assertEquals(43, token.removePrefix("zev_").length)
++        assertEquals(VerificationLink.Parsed.Token(token), parse("$base/verify-email#token=$token"))
++        // The backend encodes the token with encodeURIComponent; base64url needs no escaping, but escaped forms decode.
++        assertEquals(VerificationLink.Parsed.Token(token), parse("$base/verify-email#token=${token.replace("_", "%5F")}"))
++        assertEquals(VerificationLink.Parsed.Token(token), parse("HTTPS://API.GORABBIT.NET/verify-email/#token=$token"))
++        assertEquals(VerificationLink.Parsed.Token(token), parse("$base/verify-email?utm=x#other=1&token=$token"))
++    }
++
++    @Test fun `links of other sites, schemes and paths are ignored`() {
++        assertNull(parse("https://evil.example/verify-email#token=$token"))
++        assertNull(parse("https://api.gorabbit.net.evil.example/verify-email#token=$token"))
++        assertNull(parse("http://api.gorabbit.net/verify-email#token=$token"))
++        assertNull(parse("https://api.gorabbit.net:8443/verify-email#token=$token"))
++        assertNull(parse("https://api.gorabbit.net/reset-password#token=zpr_" + "a".repeat(43)))
++        assertNull(parse("https://api.gorabbit.net/confirm-email#token=zec_" + "a".repeat(43)))
++        assertNull(parse("zuzu://verify-email#token=$token"))
++        assertNull(parse(null))
++        assertNull(parse(""))
++        assertNull(parse("not a url at all %%%"))
++    }
++
++    @Test fun `missing, cut off, foreign and oversized tokens are malformed`() {
++        val malformed = VerificationLink.Parsed.Malformed
++        assertEquals(malformed, parse("$base/verify-email"))
++        assertEquals(malformed, parse("$base/verify-email#"))
++        assertEquals(malformed, parse("$base/verify-email#token="))
++        assertEquals(malformed, parse("$base/verify-email#token=${token.dropLast(5)}"))
++        assertEquals(malformed, parse("$base/verify-email#token=${token}AAAA"))
++        assertEquals(malformed, parse("$base/verify-email#token=zpr_" + "a".repeat(43)))
++        assertEquals(malformed, parse("$base/verify-email#token=zev_" + "a".repeat(42) + "!"))
++        // The token belongs in the fragment: a query parameter is never read.
++        assertEquals(malformed, parse("$base/verify-email?token=$token"))
++    }
++
++    @Test fun `the token is redacted from logs`() {
++        assertFalse(VerificationLink.Parsed.Token(token).toString().contains(token))
++    }
++
++    @Test fun `an opened link is handed over exactly once`() {
++        val links = IncomingVerificationLinks()
++        assertNull(links.take())
++        links.offer(VerificationLink.Parsed.Token(token))
++        assertEquals(VerificationLink.Parsed.Token(token), links.pending.value)
++        assertEquals(VerificationLink.Parsed.Token(token), links.take())
++        assertNull(links.take())
++        assertNull(links.pending.value)
++    }
++}
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index d651033..089a759 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -19,6 +19,12 @@ val appPkg: String = providers.gradleProperty("appPackageName").get()
+ val apiBaseUrl: String = providers.gradleProperty("zuzuApiBaseUrl").orElse("https://api.gorabbit.net").get().trimEnd('/')
+ require(apiBaseUrl.startsWith("https://")) { "zuzuApiBaseUrl must use HTTPS" }
+ 
++// Public website origin used in e-mailed links (backend PUBLIC_WEB_BASE_URL). Its /verify-email links
++// open the app (Android App Link). Override with -PzuzuWebBaseUrl=https://…; it must be an https origin.
++val webBaseUrl: String = providers.gradleProperty("zuzuWebBaseUrl").orElse("https://api.gorabbit.net").get().trimEnd('/')
++val webHost: String = Regex("^https://([A-Za-z0-9.-]+)$").matchEntire(webBaseUrl)?.groupValues?.get(1)
++    ?: error("zuzuWebBaseUrl must be an https:// origin without port or path")
++
+ // Release signing credentials are stored outside the Android project and Git.
+ val keystorePropertiesFile =
+     file("/home/hp/projects/keys-for-andriod-project/keystore.properties")
+@@ -65,13 +71,15 @@ android {
+     compileSdk = 36         // same as :tunnel and :ui
+ 
+     defaultConfig {
+-        applicationId = appPkg   // TEMPORARY development ID — replace before Google Play publication
++        applicationId = appPkg   // net.gorabbit.zuzu (gradle.properties); permanent once published on Google Play
+         minSdk = 24              // same as :tunnel
+         targetSdk = 36           // explicit (Google Play requires API 36 from 31 Aug 2026)
+         versionCode = providers.gradleProperty("appVersionCode").get().toInt()
+         versionName = providers.gradleProperty("appVersionName").get()
+ 
+         buildConfigField("String", "API_BASE_URL", "\"$apiBaseUrl\"")
++        buildConfigField("String", "WEB_BASE_URL", "\"$webBaseUrl\"")
++        manifestPlaceholders["zuzuWebHost"] = webHost
+ 
+         ndk {
+             // The Shadowsocks engine (:shadowsocks, native/versions.properties ABIS) is currently built
+diff --git a/docs/PROJECT_HANDOVER.md b/docs/PROJECT_HANDOVER.md
+index 71b5cd0..c056d0b 100644
+--- a/docs/PROJECT_HANDOVER.md
++++ b/docs/PROJECT_HANDOVER.md
+@@ -18,8 +18,8 @@ Related: the Control Plane (backend + admin dashboard) is a separate repository,
+ | Repository | `/home/hp/projects/wireguard-android`, a fork of the official WireGuard Android repo. The Zuzu app lives in **`:app`** |
+ | Last commit | `c44350d4 files added` (16 Nov 2026 23:03; the Control Plane directory integration and the review fixes) |
+ | Uncommitted | **Stage C** (customer sign-in, Keystore device keys, encrypted configuration delivery), see sections 13–15, plus the security-review fixes and the cipher catalogue (section 16). **Do not discard.** |
+-| Application ID | `com.example.zuzuvpn` (**temporary**, `gradle.properties` `appPackageName`; replace before Play publication). Debug adds `.debug` |
+-| Version | `appVersionName=0.1.0-dev`, `appVersionCode=1` |
++| Application ID | `net.gorabbit.zuzu` (`gradle.properties` `appPackageName`; permanent once on Google Play). Debug adds `.debug`. Kotlin namespace stays `com.example.zuzuvpn`. Earlier test builds used `com.example.zuzuvpn` (a separate app; both can be installed) |
++| Version | `appVersionName=0.1.0`, `appVersionCode=1` |
+ | Min / target / compile SDK | 24 / 36 / 36 |
+ | ABI | **arm64-v8a only** (the Shadowsocks native build) |
+ | Working VPN | **Shadowsocks** (tested on a physical phone with a debug test server). WireGuard engine **not wired** |
+@@ -318,3 +318,12 @@ Results (17 Nov 2026):
+ `tunnel/tools/elf-cleaner` and `tunnel/tools/wireguard-tools` show as modified only because of CRLF line endings
+ (no content change); do not commit them.
+ 
++
++---
++
++## E-mail verification (Android, Phase II-D backend)
++
++- `POST /app/auth/register` answers `202 {"status":"verification_sent"}`: the app shows "Confirm your e-mail"; no keys, session or enrollment. A pre-Phase II-D backend that still returns an enrollment token is enrolled as before.
++- `POST /app/auth/login` → `403 EMAIL_NOT_VERIFIED`: same screen ("not confirmed yet; we sent a new link"). The backend e-mails a new link with that answer (≥ 60 s apart, 3/hour), so "Send a new link" and "I've confirmed it, sign in" are sign-ins with the password kept in memory on that screen. There is no app resend endpoint (`/web/auth/resend-verification` needs Turnstile).
++- Link: `<PUBLIC_WEB_BASE_URL>/verify-email#token=zev_…`. App Link intent filter on `https://${zuzuWebHost}/verify-email` (`-PzuzuWebBaseUrl`, default `https://api.gorabbit.net`). The app confirms it with `POST /api/v1/web/auth/verify-email {token}` (204, or 400 `TOKEN_INVALID`) and only then shows success. A link can also be pasted on the confirmation screen.
++- App Links need `https://api.gorabbit.net/.well-known/assetlinks.json` with `net.gorabbit.zuzu` (and `net.gorabbit.zuzu.debug`) and the signing certificate SHA-256 fingerprints. Not deployed yet.
+diff --git a/gradle.properties b/gradle.properties
+index 3136f17..6a01e3b 100644
+--- a/gradle.properties
++++ b/gradle.properties
+@@ -3,12 +3,13 @@ wireguardVersionName=1.0.20260315
+ wireguardPackageName=com.wireguard.android
+ 
+ # --- Zuzu VPN (:app) ---
+-# TEMPORARY development application ID. Replace before the first Google Play upload
+-# (an applicationId can never change once published). After changing it, run ./gradlew :tunnel:clean
+-# so libwg-go.so is rebuilt with the new native paths.
+-appPackageName=com.example.zuzuvpn
++# Production application ID (debug builds add ".debug"). It can never change once published on Google
++# Play. The Kotlin namespace stays com.example.zuzuvpn (app/build.gradle.kts). After changing it, run
++# ./gradlew :tunnel:clean so libwg-go.so is rebuilt with the new native paths.
++appPackageName=net.gorabbit.zuzu
++# versionCode must increase with every upload to Google Play.
+ appVersionCode=1
+-appVersionName=0.1.0-dev
++appVersionName=0.1.0
+ 
+ # When configured, Gradle will run in incubating parallel mode.
+ # This option should only be used with decoupled projects. More details, visit

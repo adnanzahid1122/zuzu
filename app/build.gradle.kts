@@ -1,7 +1,9 @@
+
 @file:Suppress("UnstableApiUsage")
 
 import java.security.SecureRandom
 import java.util.Base64
+import java.util.Properties
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -17,6 +19,45 @@ val appPkg: String = providers.gradleProperty("appPackageName").get()
 val apiBaseUrl: String = providers.gradleProperty("zuzuApiBaseUrl").orElse("https://api.gorabbit.net").get().trimEnd('/')
 require(apiBaseUrl.startsWith("https://")) { "zuzuApiBaseUrl must use HTTPS" }
 
+// Public website origin used in e-mailed links (backend PUBLIC_WEB_BASE_URL). Its /verify-email links
+// open the app (Android App Link). Override with -PzuzuWebBaseUrl=https://…; it must be an https origin.
+val webBaseUrl: String = providers.gradleProperty("zuzuWebBaseUrl").orElse("https://api.gorabbit.net").get().trimEnd('/')
+val webHost: String = Regex("^https://([A-Za-z0-9.-]+)$").matchEntire(webBaseUrl)?.groupValues?.get(1)
+    ?: error("zuzuWebBaseUrl must be an https:// origin without port or path")
+
+// Release signing credentials are stored outside the Android project and Git.
+val keystorePropertiesFile =
+    file("/home/hp/projects/keys-for-andriod-project/keystore.properties")
+
+require(keystorePropertiesFile.isFile) {
+    "Release keystore properties not found: $keystorePropertiesFile"
+}
+
+val keystoreProperties = Properties().apply {
+    keystorePropertiesFile.inputStream().use { input ->
+        load(input)
+    }
+}
+
+val requiredSigningProperties = listOf(
+    "storeFile",
+    "storePassword",
+    "keyAlias",
+    "keyPassword",
+)
+
+requiredSigningProperties.forEach { property ->
+    require(!keystoreProperties.getProperty(property).isNullOrBlank()) {
+        "Missing '$property' in keystore.properties"
+    }
+}
+
+val releaseKeystoreFile = file(keystoreProperties.getProperty("storeFile"))
+
+require(releaseKeystoreFile.isFile) {
+    "Release keystore file not found: $releaseKeystoreFile"
+}
+
 plugins {
     alias(libs.plugins.android.application) // AGP 9.1.0 — built-in Kotlin compiles src/main/kotlin
     alias(libs.plugins.kotlin.compose)      // Compose compiler; version = KGP used by AGP (2.2.10)
@@ -30,13 +71,15 @@ android {
     compileSdk = 36         // same as :tunnel and :ui
 
     defaultConfig {
-        applicationId = appPkg   // TEMPORARY development ID — replace before Google Play publication
+        applicationId = appPkg   // net.gorabbit.zuzu (gradle.properties); permanent once published on Google Play
         minSdk = 24              // same as :tunnel
         targetSdk = 36           // explicit (Google Play requires API 36 from 31 Aug 2026)
         versionCode = providers.gradleProperty("appVersionCode").get().toInt()
         versionName = providers.gradleProperty("appVersionName").get()
 
         buildConfigField("String", "API_BASE_URL", "\"$apiBaseUrl\"")
+        buildConfigField("String", "WEB_BASE_URL", "\"$webBaseUrl\"")
+        manifestPlaceholders["zuzuWebHost"] = webHost
 
         ndk {
             // The Shadowsocks engine (:shadowsocks, native/versions.properties ABIS) is currently built
@@ -57,6 +100,15 @@ android {
         isCoreLibraryDesugaringEnabled = true
     }
 
+    signingConfigs {
+        create("releaseUpload") {
+            storeFile = releaseKeystoreFile
+            storePassword = keystoreProperties.getProperty("storePassword")
+            keyAlias = keystoreProperties.getProperty("keyAlias")
+            keyPassword = keystoreProperties.getProperty("keyPassword")
+        }
+    }
+
     buildTypes {
         debug {
             // Must stay ".debug": :tunnel builds its debug native libraries for "<appPackageName>.debug".
@@ -66,11 +118,11 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            signingConfig = signingConfigs.getByName("releaseUpload")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
-            // No signingConfig yet: add an upload key from a non-committed keystore.properties.
         }
         // Any new build type needs matchingFallbacks += "release" (or "debug"),
         // because :tunnel only defines debug and release.

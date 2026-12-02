@@ -30,6 +30,21 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!--
+              E-mail verification links (<PUBLIC_WEB_BASE_URL>/verify-email#token=…) open the app.
+              autoVerify: Android App Link; requires https://${zuzuWebHost}/.well-known/assetlinks.json
+              listing this applicationId and its signing certificate. Until then the link opens in the
+              browser (or the user enables it under App info > Open by default).
+            -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="https"
+                    android:host="${zuzuWebHost}"
+                    android:path="/verify-email" />
+            </intent-filter>
         </activity>
 
         <!--

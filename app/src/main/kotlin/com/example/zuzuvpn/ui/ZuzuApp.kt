@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -24,6 +25,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.zuzuvpn.ZuzuApplication
 import com.example.zuzuvpn.dev.DeveloperUi
 import com.example.zuzuvpn.ui.home.HomeRoute
@@ -45,9 +47,19 @@ private enum class SettingsPage { Main, Licenses, Developer, Account }
  */
 @Composable
 fun ZuzuApp() {
-    val developerUi: DeveloperUi? = (LocalContext.current.applicationContext as ZuzuApplication).container.developerTools.ui
+    val container = (LocalContext.current.applicationContext as ZuzuApplication).container
+    val developerUi: DeveloperUi? = container.developerTools.ui
     var destination by rememberSaveable { mutableStateOf(ZuzuDestination.Home) }
     var settingsPage by rememberSaveable { mutableStateOf(SettingsPage.Main) }
+
+    // An e-mail confirmation link opened the app: show the account screen, which confirms it.
+    val incomingLink by container.verificationLinks.pending.collectAsStateWithLifecycle()
+    LaunchedEffect(incomingLink) {
+        if (incomingLink != null) {
+            destination = ZuzuDestination.Settings
+            settingsPage = SettingsPage.Account
+        }
+    }
 
     BackHandler(enabled = settingsPage != SettingsPage.Main) { settingsPage = SettingsPage.Main }
     BackHandler(enabled = settingsPage == SettingsPage.Main && destination != ZuzuDestination.Home) {

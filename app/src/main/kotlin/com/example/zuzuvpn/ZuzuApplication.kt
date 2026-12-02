@@ -15,6 +15,7 @@ import com.example.zuzuvpn.delivery.DeviceInfo
 import com.example.zuzuvpn.delivery.FileEnvelopeCache
 import com.example.zuzuvpn.delivery.FileSessionStorage
 import com.example.zuzuvpn.delivery.HttpsJsonClient
+import com.example.zuzuvpn.delivery.IncomingVerificationLinks
 import com.example.zuzuvpn.delivery.SecureConfigProvider
 import kotlinx.coroutines.launch
 import com.example.zuzuvpn.data.servers.PreferencesServerSelection
@@ -82,6 +83,9 @@ class AppContainer(app: Application) {
             appVersion = BuildConfig.VERSION_NAME,
         ),
     ).also { appScope.launch { it.restore() } }
+
+    /** E-mail verification links opened from outside the app (App Links), waiting for the account screen. */
+    val verificationLinks = IncomingVerificationLinks()
 
     private val controlPlane = ControlPlaneServerDataSource(
         http = UrlConnectionHttpGetter(userAgent = userAgent),

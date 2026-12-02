@@ -327,4 +327,103 @@ class AccountFlowTest {
         assertEquals(ConfigResolution.SignInRequired, provider().resolve(serverId, "Paris"))
         assertNotEquals(0, backend.sent.size)
     }
+
+    // --- E-mail verification (Phase II-D backend) ---
+
+    private val verificationSent = { HttpResult(202, JSONObject().put("status", "verification_sent").toString()) }
+
+    @Test fun `registration answers verification pending without signing in or enrolling`() = runBlocking {
+        backend.on("/app/auth/register", verificationSent)
+        assertEquals(SignInOutcome.VerificationPending, account.signIn("ana@example.test", "correct horse battery", register = true))
+        val request = backend.sent.single()
+        assertTrue(request.url.endsWith("/app/auth/register"))
+        assertEquals("ana@example.test", JSONObject(String(request.body!!)).getString("email"))
+        // No device keys, no stored session, no enrollment and no access token.
+        assertEquals(0, keyStore.created)
+        assertNull(keyStore.keys)
+        assertNull(storage.value)
+        assertNull(account.deviceId)
+        assertFalse(account.state.value is AccountState.SignedIn)
+        assertTrue(backend.sent.none { it.url.endsWith("/app/devices") })
+    }
+
+    @Test fun `registration with an unexpected answer is not treated as success`() = runBlocking {
+        backend.on("/app/auth/register", { HttpResult(202, "") }, { HttpResult(202, JSONObject().put("status", "something_else").toString()) })
+        assertEquals(SignInOutcome.Failed("INVALID_RESPONSE"), account.signIn("ana@example.test", "correct horse battery", register = true))
+        assertEquals(SignInOutcome.Failed("INVALID_RESPONSE"), account.signIn("ana@example.test", "correct horse battery", register = true))
+        assertNull(storage.value)
+        assertEquals(0, keyStore.created)
+    }
+
+    @Test fun `registration errors keep their codes`() = runBlocking {
+        backend.on("/app/auth/register", err(400, "WEAK_PASSWORD"), err(429, "TOO_MANY_REQUESTS"))
+        assertEquals(SignInOutcome.Failed("WEAK_PASSWORD"), account.signIn("ana@example.test", "short", register = true))
+        assertEquals(SignInOutcome.Failed("TOO_MANY_REQUESTS"), account.signIn("ana@example.test", "correct horse battery", register = true))
+        backend.offline = true
+        assertEquals(SignInOutcome.Failed("NETWORK"), account.signIn("ana@example.test", "correct horse battery", register = true))
+        assertNull(storage.value)
+    }
+
+    @Test fun `a backend from before verification still enrolls after registration`() = runBlocking {
+        backend.on("/app/auth/register", ok(signInBody()))
+        backend.on("/app/devices", ok(enrolled(Vectors.keysOf(vector))))
+        assertEquals(SignInOutcome.Success, account.signIn("ana@example.test", "correct horse battery", register = true))
+        assertEquals(AccountState.SignedIn("ana@example.test", vectorDeviceId), account.state.value)
+    }
+
+    @Test fun `an unconfirmed address is reported as such, not as wrong credentials`() = runBlocking {
+        backend.on("/app/auth/login", err(403, "EMAIL_NOT_VERIFIED"))
+        val outcome = account.signIn("ana@example.test", "correct horse battery", register = false)
+        assertEquals(SignInOutcome.EmailNotVerified, outcome)
+        assertNotEquals(SignInOutcome.Failed("INVALID_CREDENTIALS"), outcome)
+        assertEquals(0, keyStore.created)
+        assertNull(storage.value)
+        assertTrue(backend.sent.none { it.url.endsWith("/app/devices") })
+    }
+
+    @Test fun `other sign-in failures are unchanged`() = runBlocking {
+        backend.on("/app/auth/login", err(403, "ACCOUNT_DISABLED"), err(429, "TOO_MANY_REQUESTS"))
+        assertEquals(SignInOutcome.Failed("ACCOUNT_DISABLED"), account.signIn("ana@example.test", "correct horse battery", false))
+        assertEquals(SignInOutcome.Failed("TOO_MANY_REQUESTS"), account.signIn("ana@example.test", "correct horse battery", false))
+    }
+
+    @Test fun `confirming a link calls the backend and reports only its answer`() = runBlocking {
+        val token = "zev_" + "A".repeat(43)
+        backend.on("/web/auth/verify-email", { HttpResult(204, "") })
+        assertEquals(EmailVerificationOutcome.Verified, account.confirmEmail(token))
+        val request = backend.sent.single()
+        assertEquals("POST", request.method)
+        assertEquals(token, JSONObject(String(request.body!!)).getString("token"))
+        // Confirming does not sign in.
+        assertNull(storage.value)
+        assertFalse(account.state.value is AccountState.SignedIn)
+    }
+
+    @Test fun `invalid, expired, used, throttled and failed confirmations are distinguished from success`() = runBlocking {
+        val token = "zev_" + "B".repeat(43)
+        backend.on(
+            "/web/auth/verify-email",
+            err(400, "TOKEN_INVALID"),
+            err(400, "BAD_REQUEST"),
+            err(429, "TOO_MANY_REQUESTS"),
+            err(500, "INTERNAL_ERROR"),
+            { HttpResult(200, "not json") },
+        )
+        assertEquals(EmailVerificationOutcome.InvalidLink, account.confirmEmail(token))
+        assertEquals(EmailVerificationOutcome.InvalidLink, account.confirmEmail(token))
+        assertEquals(EmailVerificationOutcome.RateLimited, account.confirmEmail(token))
+        assertEquals(EmailVerificationOutcome.Failed, account.confirmEmail(token))
+        assertEquals(EmailVerificationOutcome.Failed, account.confirmEmail(token))
+        backend.offline = true
+        assertEquals(EmailVerificationOutcome.Network, account.confirmEmail(token))
+    }
+
+    @Test fun `a signed-in session is untouched by confirming a link`() = runBlocking {
+        signedIn()
+        val before = storage.value
+        backend.on("/web/auth/verify-email", err(400, "TOKEN_INVALID"))
+        assertEquals(EmailVerificationOutcome.InvalidLink, account.confirmEmail("zev_" + "C".repeat(43)))
+        assertEquals(before, storage.value)
+        assertEquals(AccountState.SignedIn("ana@example.test", vectorDeviceId), account.state.value)
+    }
 }

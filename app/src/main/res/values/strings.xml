@@ -133,6 +133,33 @@
     <string name="account_error_network">Zuzu can\'t be reached. Check your connection.</string>
     <string name="account_error_keystore">This phone\'s secure key storage is not available.</string>
     <string name="account_error_generic">Sign-in failed. Please try again.</string>
+
+    <!-- Account: e-mail verification -->
+    <string name="account_verify_title">Confirm your e-mail</string>
+    <string name="account_verify_sent_body">We sent an e-mail to %1$s. If this is a new account, open the confirmation link in it on this phone, then sign in. If this address already has an account, the e-mail explains how to sign in instead.</string>
+    <string name="account_verify_sent_body_no_email">We sent you an e-mail. If this is a new account, open the confirmation link in it on this phone, then sign in. If this address already has an account, the e-mail explains how to sign in instead.</string>
+    <string name="account_verify_existing_account">This e-mail address probably already has an account with a different password. Sign in with that password, or reset it.</string>
+    <string name="account_forgot_password">Forgot password?</string>
+    <string name="account_verify_required_body">Your e-mail address %1$s is not confirmed yet. We sent you a new confirmation link. Open it on this phone, then sign in.</string>
+    <string name="account_verify_spam_hint">Can\'t find it? Check your spam folder. The link works once and expires.</string>
+    <string name="account_verify_continue">I\'ve confirmed it, sign in</string>
+    <string name="account_verify_resend">Send a new link</string>
+    <string name="account_verify_resend_wait">Send a new link (%1$d s)</string>
+    <string name="account_verify_resent">If a new link was due, it is on its way. We send at most one a minute and three an hour.</string>
+    <string name="account_verify_still_pending">Your e-mail is not confirmed yet. Open the newest link we sent you.</string>
+    <string name="account_verify_password_needed">Sign in again with your password to send a new link.</string>
+    <string name="account_verify_back">Back to sign in</string>
+    <string name="account_verify_paste_label">Or paste the link from the e-mail</string>
+    <string name="account_verify_paste_action">Confirm link</string>
+    <string name="account_verify_paste_invalid">That is not a Zuzu confirmation link.</string>
+    <string name="account_verifying">Confirming your e-mail…</string>
+    <string name="account_verified_title">E-mail confirmed</string>
+    <string name="account_verified_body">Your e-mail address is confirmed. You can sign in now.</string>
+    <string name="account_verify_failed_title">Link not valid</string>
+    <string name="account_verify_invalid_body">This confirmation link is invalid, has expired or was already used. Sign in to get a new one.</string>
+    <string name="account_verify_network_body">Zuzu can\'t be reached, so the link was not confirmed. Check your connection and open the link again.</string>
+    <string name="account_verify_rate_limited_body">Too many attempts. Wait a few minutes and open the link again.</string>
+    <string name="account_verify_error_body">The link could not be confirmed right now. Please try again later.</string>
     <string name="location_development_tag">Development</string>
     <string name="location_development_subtitle">Development test server</string>
 

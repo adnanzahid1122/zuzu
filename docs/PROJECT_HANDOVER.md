@@ -18,8 +18,8 @@ Related: the Control Plane (backend + admin dashboard) is a separate repository,
 | Repository | `/home/hp/projects/wireguard-android`, a fork of the official WireGuard Android repo. The Zuzu app lives in **`:app`** |
 | Last commit | `c44350d4 files added` (16 Nov 2026 23:03; the Control Plane directory integration and the review fixes) |
 | Uncommitted | **Stage C** (customer sign-in, Keystore device keys, encrypted configuration delivery), see sections 13–15, plus the security-review fixes and the cipher catalogue (section 16). **Do not discard.** |
-| Application ID | `com.example.zuzuvpn` (**temporary**, `gradle.properties` `appPackageName`; replace before Play publication). Debug adds `.debug` |
-| Version | `appVersionName=0.1.0-dev`, `appVersionCode=1` |
+| Application ID | `net.gorabbit.zuzu` (`gradle.properties` `appPackageName`; permanent once on Google Play). Debug adds `.debug`. Kotlin namespace stays `com.example.zuzuvpn`. Earlier test builds used `com.example.zuzuvpn` (a separate app; both can be installed) |
+| Version | `appVersionName=0.1.0`, `appVersionCode=1` |
 | Min / target / compile SDK | 24 / 36 / 36 |
 | ABI | **arm64-v8a only** (the Shadowsocks native build) |
 | Working VPN | **Shadowsocks** (tested on a physical phone with a debug test server). WireGuard engine **not wired** |
@@ -318,3 +318,12 @@ Results (17 Nov 2026):
 `tunnel/tools/elf-cleaner` and `tunnel/tools/wireguard-tools` show as modified only because of CRLF line endings
 (no content change); do not commit them.
 
+
+---
+
+## E-mail verification (Android, Phase II-D backend)
+
+- `POST /app/auth/register` answers `202 {"status":"verification_sent"}`: the app shows "Confirm your e-mail"; no keys, session or enrollment. A pre-Phase II-D backend that still returns an enrollment token is enrolled as before.
+- `POST /app/auth/login` → `403 EMAIL_NOT_VERIFIED`: same screen ("not confirmed yet; we sent a new link"). The backend e-mails a new link with that answer (≥ 60 s apart, 3/hour), so "Send a new link" and "I've confirmed it, sign in" are sign-ins with the password kept in memory on that screen. There is no app resend endpoint (`/web/auth/resend-verification` needs Turnstile).
+- Link: `<PUBLIC_WEB_BASE_URL>/verify-email#token=zev_…`. App Link intent filter on `https://${zuzuWebHost}/verify-email` (`-PzuzuWebBaseUrl`, default `https://api.gorabbit.net`). The app confirms it with `POST /api/v1/web/auth/verify-email {token}` (204, or 400 `TOKEN_INVALID`) and only then shows success. A link can also be pasted on the confirmation screen.
+- App Links need `https://api.gorabbit.net/.well-known/assetlinks.json` with `net.gorabbit.zuzu` (and `net.gorabbit.zuzu.debug`) and the signing certificate SHA-256 fingerprints. Not deployed yet.

@@ -96,6 +96,15 @@ data class EnrollResult(val deviceId: String, val reattached: Boolean, val token
 
 data class RegisteredDevice(val id: String, val label: String, val model: String?, val lastSeenAt: String?)
 
+/** Answer of POST /app/auth/register. */
+sealed interface RegisterResult {
+    /** 202 {"status":"verification_sent"}: a verification link was e-mailed; no credentials were issued. */
+    data object VerificationSent : RegisterResult
+
+    /** A backend from before mandatory e-mail verification (Phase II-D) answers with an enrollment token. */
+    data class SignedIn(val result: SignInResult) : RegisterResult
+}
+
 /** Typed client for the customer endpoints of docs/api/app-api-v1.md. [root] ends with "/api/v1". */
 class AppApi(private val root: String, private val http: JsonHttp) {
     private val rootPath: String = URL(root).path.trimEnd('/')
@@ -130,8 +139,27 @@ class AppApi(private val root: String, private val http: JsonHttp) {
         return SignInResult(token, customer.getString("id"), customer.getString("email"), jti)
     }
 
-    suspend fun register(email: String, password: String): SignInResult =
-        signIn(call("POST", "/app/auth/register", JSONObject().put("email", email).put("password", password)))
+    /**
+     * Creates an account. Since Phase II-D the backend answers 202 {"status":"verification_sent"} for
+     * every valid request (also for an address that already has an account) and issues no credentials.
+     */
+    suspend fun register(email: String, password: String): RegisterResult {
+        val o = call("POST", "/app/auth/register", JSONObject().put("email", email).put("password", password))
+        return when {
+            o?.optString("status") == "verification_sent" -> RegisterResult.VerificationSent
+            o != null && o.has("enrollmentToken") -> RegisterResult.SignedIn(signIn(o))
+            else -> throw ApiFailure(200, "INVALID_RESPONSE", null)
+        }
+    }
+
+    /**
+     * Confirms an e-mail address with the single-use token of the e-mailed link
+     * (POST /web/auth/verify-email: no CAPTCHA, protected by the token itself). 204 on success;
+     * 400 TOKEN_INVALID for invalid, expired, used or revoked links.
+     */
+    suspend fun verifyEmail(token: String) {
+        call("POST", "/web/auth/verify-email", JSONObject().put("token", token))
+    }
 
     suspend fun login(email: String, password: String): SignInResult =
         signIn(call("POST", "/app/auth/login", JSONObject().put("email", email).put("password", password)))

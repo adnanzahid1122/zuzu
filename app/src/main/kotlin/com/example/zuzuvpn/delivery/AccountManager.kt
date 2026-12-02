@@ -27,8 +27,31 @@ sealed interface SignInOutcome {
     /** Device limit reached: the user may replace one of [devices] (needs the same credentials again). */
     data class DeviceLimit(val limit: Int, val devices: List<RegisteredDevice>) : SignInOutcome
 
+    /**
+     * Registration accepted: a verification link was e-mailed. Nothing was stored and no device was
+     * enrolled; the account can sign in after the link is confirmed.
+     */
+    data object VerificationPending : SignInOutcome
+
+    /**
+     * 403 EMAIL_NOT_VERIFIED: the password was right but the address is not confirmed yet. The
+     * backend e-mails a new link with this answer (at most once a minute, 3 per hour).
+     */
+    data object EmailNotVerified : SignInOutcome
+
     /** [code] is the backend's error code (e.g. INVALID_CREDENTIALS) or NETWORK / KEYSTORE. */
     data class Failed(val code: String) : SignInOutcome
+}
+
+/** Result of confirming an e-mailed verification link. */
+enum class EmailVerificationOutcome {
+    Verified,
+
+    /** Malformed, expired, already used or revoked (the backend does not distinguish them). */
+    InvalidLink,
+    RateLimited,
+    Network,
+    Failed,
 }
 
 /** Information about this installation sent at enrollment. */
@@ -92,8 +115,48 @@ class AccountManager(
     val currentKeys: DeviceKeys? get() = keys
 
     // Sign-in work (Keystore key generation: RSA-3072 can take seconds on older phones) never runs on the main thread.
-    suspend fun signIn(email: String, password: String, register: Boolean): SignInOutcome = withContext(Dispatchers.IO) {
-        authenticate(email to password, signIn = { if (register) api.register(email, password) else api.login(email, password) }, retry = { api.login(email, password) })
+    suspend fun signIn(email: String, password: String, register: Boolean): SignInOutcome =
+        if (register) this.register(email, password) else withContext(Dispatchers.IO) {
+            authenticate(email to password, signIn = { api.login(email, password) }, retry = { api.login(email, password) })
+        }
+
+    /**
+     * Creates an account. With mandatory e-mail verification this only e-mails a link: no keys are
+     * created, nothing is stored and no device is enrolled ([SignInOutcome.VerificationPending]).
+     * A backend from before verification still answers with an enrollment token, which is enrolled
+     * exactly like a sign-in.
+     */
+    suspend fun register(email: String, password: String): SignInOutcome = withContext(Dispatchers.IO) {
+        val result = try {
+            api.register(email, password)
+        } catch (e: ApiFailure) {
+            return@withContext SignInOutcome.Failed(e.code)
+        } catch (e: NetworkFailure) {
+            return@withContext SignInOutcome.Failed("NETWORK")
+        }
+        when (result) {
+            RegisterResult.VerificationSent -> SignInOutcome.VerificationPending
+            is RegisterResult.SignedIn -> authenticate(email to password, signIn = { result.result }, retry = { api.login(email, password) })
+        }
+    }
+
+    /**
+     * Confirms an e-mail address with the token of a verification link. Does not sign in and does
+     * not touch the stored session. The token is never logged.
+     */
+    suspend fun confirmEmail(token: String): EmailVerificationOutcome = withContext(Dispatchers.IO) {
+        try {
+            api.verifyEmail(token)
+            EmailVerificationOutcome.Verified
+        } catch (e: ApiFailure) {
+            when {
+                e.code == "TOKEN_INVALID" || e.code == "BAD_REQUEST" -> EmailVerificationOutcome.InvalidLink
+                e.code == "TOO_MANY_REQUESTS" || e.status == 429 -> EmailVerificationOutcome.RateLimited
+                else -> EmailVerificationOutcome.Failed
+            }
+        } catch (e: NetworkFailure) {
+            EmailVerificationOutcome.Network
+        }
     }
 
     suspend fun signInWithGoogle(idToken: String): SignInOutcome = withContext(Dispatchers.IO) {
@@ -139,6 +202,8 @@ class AccountManager(
             if (e.code == "DEVICE_LIMIT_REACHED") {
                 pendingCredentials = credentials
                 SignInOutcome.DeviceLimit(e.data?.optInt("limit") ?: 0, AppApi.devicesOf(e))
+            } else if (e.code == "EMAIL_NOT_VERIFIED") {
+                SignInOutcome.EmailNotVerified
             } else {
                 SignInOutcome.Failed(e.code)
             }

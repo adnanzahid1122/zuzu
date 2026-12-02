@@ -1,0 +1,698 @@
+diff --git a/.gitignore b/.gitignore
+index 32fb5a8..131ca02 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -23,3 +23,8 @@ maint/
+ 
+ # Zuzu debug test-server configuration (contains credentials; never commit)
+ /zuzu-dev/test-servers.json
++
++# Release signing (upload key). Never commit keystores or their passwords.
++keystore.properties
++*.keystore
++*.p12
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index dfbc779..d1b3515 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -2,6 +2,7 @@
+ 
+ import java.security.SecureRandom
+ import java.util.Base64
++import java.util.Properties
+ import javax.crypto.Cipher
+ import javax.crypto.spec.GCMParameterSpec
+ import javax.crypto.spec.SecretKeySpec
+@@ -17,6 +18,38 @@ val appPkg: String = providers.gradleProperty("appPackageName").get()
+ val apiBaseUrl: String = providers.gradleProperty("zuzuApiBaseUrl").orElse("https://api.gorabbit.net").get().trimEnd('/')
+ require(apiBaseUrl.startsWith("https://")) { "zuzuApiBaseUrl must use HTTPS" }
+ 
++// Public pages Google Play requires (gradle.properties or -P...). Empty = not configured yet: debug
++// builds say so in Settings, and release packaging fails in verifyReleaseInputs (below).
++fun optionalHttpsUrl(name: String): String {
++    val value = providers.gradleProperty(name).orElse("").get().trim()
++    require(value.isEmpty() || value.startsWith("https://")) { "$name must be an https:// URL (or empty)" }
++    return value
++}
++val privacyPolicyUrl: String = optionalHttpsUrl("zuzuPrivacyPolicyUrl")
++val accountDeletionUrl: String = optionalHttpsUrl("zuzuAccountDeletionUrl")
++
++// Release (upload key) signing. Credentials live only in an untracked properties file, by default
++// <repo>/keystore.properties (git-ignored); -PzuzuKeystoreProperties=/abs/path selects another one.
++// Keys: storeFile (absolute, or relative to the properties file), storePassword, keyAlias,
++// keyPassword. Values are never printed. Without a complete file the release variant is unsigned
++// and verifyReleaseInputs stops assembleRelease / bundleRelease; debug builds are unaffected.
++val keystorePropertiesFile: File = providers.gradleProperty("zuzuKeystoreProperties")
++    .map { file(it) }
++    .orElse(rootProject.layout.projectDirectory.file("keystore.properties").asFile)
++    .get()
++val releaseSigning: Properties? = keystorePropertiesFile.takeIf { it.isFile }
++    ?.let { f -> Properties().apply { f.inputStream().use { load(it) } } }
++val signingKeys = listOf("storeFile", "storePassword", "keyAlias", "keyPassword")
++val releaseStoreFile: File? = releaseSigning?.getProperty("storeFile")?.trim()?.takeIf { it.isNotEmpty() }
++    ?.let { path -> File(path).let { if (it.isAbsolute) it else keystorePropertiesFile.parentFile.resolve(path) } }
++val signingProblem: String? = when {
++    releaseSigning == null -> "no signing properties file at ${keystorePropertiesFile.path}"
++    signingKeys.any { releaseSigning?.getProperty(it).isNullOrBlank() } ->
++        "${keystorePropertiesFile.name} is missing: " + signingKeys.filter { releaseSigning?.getProperty(it).isNullOrBlank() }.joinToString()
++    releaseStoreFile?.isFile != true -> "the keystore named by storeFile in ${keystorePropertiesFile.name} does not exist"
++    else -> null
++}
++
+ plugins {
+     alias(libs.plugins.android.application) // AGP 9.1.0 — built-in Kotlin compiles src/main/kotlin
+     alias(libs.plugins.kotlin.compose)      // Compose compiler; version = KGP used by AGP (2.2.10)
+@@ -30,13 +63,15 @@ android {
+     compileSdk = 36         // same as :tunnel and :ui
+ 
+     defaultConfig {
+-        applicationId = appPkg   // TEMPORARY development ID — replace before Google Play publication
++        applicationId = appPkg   // net.gorabbit.zuzu (gradle.properties); permanent once published
+         minSdk = 24              // same as :tunnel
+         targetSdk = 36           // explicit (Google Play requires API 36 from 31 Aug 2026)
+         versionCode = providers.gradleProperty("appVersionCode").get().toInt()
+         versionName = providers.gradleProperty("appVersionName").get()
+ 
+         buildConfigField("String", "API_BASE_URL", "\"$apiBaseUrl\"")
++        buildConfigField("String", "PRIVACY_POLICY_URL", "\"$privacyPolicyUrl\"")
++        buildConfigField("String", "ACCOUNT_DELETION_URL", "\"$accountDeletionUrl\"")
+ 
+         ndk {
+             // The Shadowsocks engine (:shadowsocks, native/versions.properties ABIS) is currently built
+@@ -57,6 +92,18 @@ android {
+         isCoreLibraryDesugaringEnabled = true
+     }
+ 
++    signingConfigs {
++        if (signingProblem == null) {
++            val props = checkNotNull(releaseSigning)
++            create("release") {
++                storeFile = releaseStoreFile
++                storePassword = props.getProperty("storePassword")
++                keyAlias = props.getProperty("keyAlias")
++                keyPassword = props.getProperty("keyPassword")
++            }
++        }
++    }
++
+     buildTypes {
+         debug {
+             // Must stay ".debug": :tunnel builds its debug native libraries for "<appPackageName>.debug".
+@@ -70,7 +117,9 @@ android {
+                 getDefaultProguardFile("proguard-android-optimize.txt"),
+                 "proguard-rules.pro",
+             )
+-            // No signingConfig yet: add an upload key from a non-committed keystore.properties.
++            // Upload key from the untracked keystore.properties; null (unsigned) when it is not set up,
++            // in which case verifyReleaseInputs stops packaging with the reason.
++            signingConfig = signingConfigs.findByName("release")
+         }
+         // Any new build type needs matchingFallbacks += "release" (or "debug"),
+         // because :tunnel only defines debug and release.
+@@ -78,8 +127,8 @@ android {
+ 
+     packaging {
+         jniLibs {
+-            // :tunnel still builds the wg / wg-quick root-backend executables (GPL-2.0, wireguard-tools)
+-            // for :ui. Zuzu VPN never uses WgQuickBackend, so they are kept out of this APK.
++            // :tunnel (debug builds only, see dependencies) still builds the wg / wg-quick root-backend
++            // executables (GPL-2.0, wireguard-tools) for :ui. Zuzu VPN never uses WgQuickBackend.
+             excludes += setOf("**/libwg.so", "**/libwg-quick.so")
+         }
+         resources {
+@@ -176,8 +225,44 @@ androidComponents {
+     }
+ }
+ 
++/**
++ * Stops release packaging (assembleRelease / bundleRelease) unless everything a Play upload needs is
++ * configured: upload signing and the privacy-policy and account-deletion URLs. Manifest merging,
++ * dependency reports and debug builds are not affected. Prints reasons only, never secret values.
++ */
++abstract class VerifyReleaseInputs : DefaultTask() {
++    @get:Input abstract val problems: ListProperty<String>
++
++    @TaskAction
++    fun verify() {
++        val list = problems.get()
++        if (list.isNotEmpty()) {
++            throw GradleException("Release build is not ready for Google Play:\n" + list.joinToString("\n") { "  - $it" })
++        }
++    }
++}
++
++val verifyReleaseInputs = tasks.register<VerifyReleaseInputs>("verifyReleaseInputs") {
++    group = "verification"
++    description = "Checks upload signing and the required Play URLs before release packaging."
++    problems.set(
++        listOfNotNull(
++            signingProblem?.let { "upload signing: $it (see keystore.properties in app/build.gradle.kts)" },
++            "zuzuPrivacyPolicyUrl is not set (gradle.properties)".takeIf { privacyPolicyUrl.isEmpty() },
++            "zuzuAccountDeletionUrl is not set (gradle.properties)".takeIf { accountDeletionUrl.isEmpty() },
++        ),
++    )
++}
++tasks.configureEach {
++    if (name in setOf("assembleRelease", "bundleRelease", "packageRelease", "packageReleaseBundle")) dependsOn(verifyReleaseInputs)
++}
++
+ dependencies {
+-    implementation(project(":tunnel")) // WireGuard engine: GoBackend, config, crypto
++    // WireGuard engine (GoBackend, libwg-go.so, GoBackend$VpnService). Zuzu VPN ships Shadowsocks
++    // only, so :tunnel is a debug-only dependency: release builds contain neither its classes, its
++    // native library nor its VpnService manifest entry. Debug keeps it for the Developer screen probe
++    // (src/debug/.../engine/EngineInfo.kt).
++    debugImplementation(project(":tunnel"))
+     implementation(project(":shadowsocks")) // Shadowsocks engine: shadowsocks-rust + hev-socks5-tunnel (JNI)
+ 
+     implementation(libs.androidx.core.ktx)
+diff --git a/app/proguard-rules.pro b/app/proguard-rules.pro
+index e09ef4a..298fe6f 100644
+--- a/app/proguard-rules.pro
++++ b/app/proguard-rules.pro
+@@ -1,4 +1,7 @@
+ # Zuzu VPN release shrinking rules.
++#
++# Note: release builds no longer depend on :tunnel (debugImplementation in app/build.gradle.kts),
++# so the WireGuard rules below currently match nothing. They are kept for when WireGuard ships.
+ 
+ # The WireGuard JNI glue (tunnel/tools/libwg-go/jni.c) binds by fully-qualified class and method name:
+ #   Java_com_wireguard_android_backend_GoBackend_wgTurnOn / wgTurnOff / wgGetSocketV4 /
+diff --git a/app/src/main/kotlin/com/example/zuzuvpn/engine/EngineInfo.kt b/app/src/debug/kotlin/com/example/zuzuvpn/engine/EngineInfo.kt
+similarity index 90%
+rename from app/src/main/kotlin/com/example/zuzuvpn/engine/EngineInfo.kt
+rename to app/src/debug/kotlin/com/example/zuzuvpn/engine/EngineInfo.kt
+index 8c01649..a9eff51 100644
+--- a/app/src/main/kotlin/com/example/zuzuvpn/engine/EngineInfo.kt
++++ b/app/src/debug/kotlin/com/example/zuzuvpn/engine/EngineInfo.kt
+@@ -8,6 +8,9 @@ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.withContext
+ 
+ /**
++ * Debug builds only (used by the Developer screen). Release builds do not depend on :tunnel, so
++ * GoBackend and libwg-go.so exist only in debug APKs.
++ *
+  * Read-only probe of the bundled WireGuard engine (:tunnel).
+  *
+  * Constructing [GoBackend] loads libwg-go.so through JNI, so a successful version string proves
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 3067885..ec3e848 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -36,7 +36,7 @@
+           Zuzu's VPN service (Shadowsocks today; the common owner of the VPN interface).
+           specialUse: a user-initiated VPN tunnel that must keep running with the screen off.
+           The higher intent-filter priority makes the system's always-on VPN start this service
+-          rather than the WireGuard GoBackend service merged in from :tunnel.
++          rather than the WireGuard GoBackend service, which is merged in from :tunnel in debug builds.
+         -->
+         <service
+             android:name=".vpn.ZuzuVpnService"
+@@ -52,9 +52,10 @@
+         </service>
+ 
+         <!--
+-          com.wireguard.android.backend.GoBackend$VpnService (BIND_VPN_SERVICE) is merged in from
+-          tunnel/src/main/AndroidManifest.xml unchanged. It is not used until WireGuard is wired
+-          into the common VpnController.
++          Debug builds only: com.wireguard.android.backend.GoBackend$VpnService (BIND_VPN_SERVICE) is
++          merged in from tunnel/src/main/AndroidManifest.xml unchanged, because :tunnel is a
++          debugImplementation dependency (app/build.gradle.kts). Release builds do not depend on
++          :tunnel, so their merged manifest contains only ZuzuVpnService.
+         -->
+     </application>
+ </manifest>
+diff --git a/app/src/main/kotlin/com/example/zuzuvpn/data/controlplane/ControlPlaneServerDataSource.kt b/app/src/main/kotlin/com/example/zuzuvpn/data/controlplane/ControlPlaneServerDataSource.kt
+index 93874ee..1ae6328 100644
+--- a/app/src/main/kotlin/com/example/zuzuvpn/data/controlplane/ControlPlaneServerDataSource.kt
++++ b/app/src/main/kotlin/com/example/zuzuvpn/data/controlplane/ControlPlaneServerDataSource.kt
+@@ -8,6 +8,7 @@ import com.example.zuzuvpn.data.servers.DirectoryError
+ import com.example.zuzuvpn.data.servers.ServerDataSource
+ import com.example.zuzuvpn.data.servers.ServerDirectory
+ import com.example.zuzuvpn.data.servers.ServerInfo
++import com.example.zuzuvpn.vpn.VpnProtocol
+ import kotlinx.coroutines.flow.MutableStateFlow
+ import kotlinx.coroutines.flow.StateFlow
+ import kotlinx.coroutines.flow.asStateFlow
+@@ -23,6 +24,9 @@ import java.io.IOException
+  * Each [refresh] re-reads the whole directory, so servers added, changed, disabled or removed in
+  * the dashboard appear on the next refresh. A failed refresh keeps the last good list and reports
+  * the error alongside it. Nothing is cached on disk.
++ *
++ * Only servers whose protocol this app can connect with ([supportedProtocols]) are offered: a
++ * WireGuard entry in the directory never reaches Locations while the app ships Shadowsocks only.
+  */
+ class ControlPlaneServerDataSource(
+     private val http: HttpGetter,
+@@ -30,6 +34,8 @@ class ControlPlaneServerDataSource(
+     private val maxPages: Int = 20,
+     /** Encrypted per-device configuration delivery; null = directory only (no configurations). */
+     private val configs: SecureConfigProvider? = null,
++    /** Protocols this build can connect with; other directory entries are dropped. */
++    private val supportedProtocols: Set<VpnProtocol> = SUPPORTED_PROTOCOLS,
+ ) : ServerDataSource {
+     private val state = MutableStateFlow<ServerDirectory>(ServerDirectory.Loading)
+     override val directory: StateFlow<ServerDirectory> = state.asStateFlow()
+@@ -87,7 +93,9 @@ class ControlPlaneServerDataSource(
+             if (result.servers.isEmpty() && result.skipped == 0 || seen >= result.total) break
+         }
+         if (skipped > 0) Log.w(TAG, "Skipped $skipped malformed server entries")
+-        return all.values.toList()
++        val (usable, unsupported) = all.values.partition { it.protocol in supportedProtocols }
++        if (unsupported.isNotEmpty()) Log.i(TAG, "Hid ${unsupported.size} servers with an unsupported protocol")
++        return usable
+     }
+ 
+     private suspend fun fetch(url: String): String {
+@@ -106,7 +114,10 @@ class ControlPlaneServerDataSource(
+ 
+     private class DirectoryFailure(val error: DirectoryError) : Exception()
+ 
+-    private companion object {
+-        const val TAG = "ZuzuDirectory"
++    companion object {
++        private const val TAG = "ZuzuDirectory"
++
++        /** Zuzu VPN 1.x connects with Shadowsocks only (the WireGuard engine is not part of the product). */
++        val SUPPORTED_PROTOCOLS: Set<VpnProtocol> = setOf(VpnProtocol.Shadowsocks)
+     }
+ }
+diff --git a/app/src/main/kotlin/com/example/zuzuvpn/ui/components/ExternalLinks.kt b/app/src/main/kotlin/com/example/zuzuvpn/ui/components/ExternalLinks.kt
+new file mode 100644
+index 0000000..15ec043
+--- /dev/null
++++ b/app/src/main/kotlin/com/example/zuzuvpn/ui/components/ExternalLinks.kt
+@@ -0,0 +1,23 @@
++package com.example.zuzuvpn.ui.components
++
++import android.content.ActivityNotFoundException
++import android.content.Context
++import android.content.Intent
++import android.widget.Toast
++import androidx.core.net.toUri
++import com.example.zuzuvpn.R
++
++/**
++ * Opens a public https:// page (privacy policy, account deletion) in the user's browser.
++ * The URLs come from the build configuration (BuildConfig); a blank URL means "not configured in this
++ * build" and nothing is opened. Returns whether a URL was configured.
++ */
++fun openExternalPage(context: Context, url: String): Boolean {
++    if (url.isBlank()) return false
++    try {
++        context.startActivity(Intent(Intent.ACTION_VIEW, url.toUri()).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
++    } catch (e: ActivityNotFoundException) {
++        Toast.makeText(context, R.string.settings_link_open_failed, Toast.LENGTH_SHORT).show()
++    }
++    return true
++}
+diff --git a/app/src/main/kotlin/com/example/zuzuvpn/ui/home/HomeScreen.kt b/app/src/main/kotlin/com/example/zuzuvpn/ui/home/HomeScreen.kt
+index 60f2531..7f1f354 100644
+--- a/app/src/main/kotlin/com/example/zuzuvpn/ui/home/HomeScreen.kt
++++ b/app/src/main/kotlin/com/example/zuzuvpn/ui/home/HomeScreen.kt
+@@ -34,7 +34,11 @@ import androidx.compose.material3.Text
+ import androidx.compose.runtime.Composable
+ import androidx.compose.runtime.LaunchedEffect
+ import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
+ import androidx.compose.runtime.produceState
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.saveable.rememberSaveable
++import androidx.compose.runtime.setValue
+ import androidx.compose.ui.Alignment
+ import androidx.compose.ui.Modifier
+ import androidx.compose.ui.graphics.Brush
+@@ -70,7 +74,8 @@ import kotlinx.coroutines.delay
+ 
+ /**
+  * Stateful entry point: owns the [HomeViewModel] and the Activity-result launchers for the
+- * notification permission (Android 13+) and the system VPN consent dialog.
++ * notification permission (Android 13+) and the system VPN consent dialog. Before the first system
++ * VPN dialog the user must agree to the in-app [VpnDisclosureDialog].
+  */
+ @Composable
+ fun HomeRoute(
+@@ -93,19 +98,43 @@ fun HomeRoute(
+     val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+         requestVpnConsent()
+     }
++    val requestPermissions = {
++        val needsNotificationPermission = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
++            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
++            PackageManager.PERMISSION_GRANTED
++        if (needsNotificationPermission) {
++            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
++        } else {
++            requestVpnConsent()
++        }
++    }
++
++    // Google Play VpnService policy: an in-app disclosure with an affirmative choice comes first.
++    val disclosure = remember(context) { VpnDisclosureStore(context) }
++    var showDisclosure by rememberSaveable { mutableStateOf(false) }
++    if (showDisclosure) {
++        VpnDisclosureDialog(
++            onAgree = {
++                disclosure.accept()
++                showDisclosure = false
++                requestPermissions()
++            },
++            onDecline = {
++                showDisclosure = false
++                viewModel.onDisclosureDeclined()
++            },
++        )
++    }
+ 
+     LaunchedEffect(viewModel) {
+         viewModel.uiEvents.collect { event ->
+             when (event) {
+                 HomeEvent.OpenLocations -> onOpenLocations()
+                 HomeEvent.RequestVpnPermission -> {
+-                    val needsNotificationPermission = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+-                        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+-                        PackageManager.PERMISSION_GRANTED
+-                    if (needsNotificationPermission) {
+-                        notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
++                    if (disclosure.accepted) {
++                        requestPermissions()
+                     } else {
+-                        requestVpnConsent()
++                        showDisclosure = true
+                     }
+                 }
+             }
+diff --git a/app/src/main/kotlin/com/example/zuzuvpn/ui/home/HomeViewModel.kt b/app/src/main/kotlin/com/example/zuzuvpn/ui/home/HomeViewModel.kt
+index c35655d..10c910e 100644
+--- a/app/src/main/kotlin/com/example/zuzuvpn/ui/home/HomeViewModel.kt
++++ b/app/src/main/kotlin/com/example/zuzuvpn/ui/home/HomeViewModel.kt
+@@ -102,6 +102,11 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
+         }
+     }
+ 
++    /** The user chose "Not now" in the VPN disclosure: drop the prepared configuration, connect nothing. */
++    fun onDisclosureDeclined() {
++        pending = null
++    }
++
+     fun onChangeLocation() {
+         events.trySend(HomeEvent.OpenLocations)
+     }
+diff --git a/app/src/main/kotlin/com/example/zuzuvpn/ui/home/VpnDisclosure.kt b/app/src/main/kotlin/com/example/zuzuvpn/ui/home/VpnDisclosure.kt
+new file mode 100644
+index 0000000..f61feb7
+--- /dev/null
++++ b/app/src/main/kotlin/com/example/zuzuvpn/ui/home/VpnDisclosure.kt
+@@ -0,0 +1,77 @@
++package com.example.zuzuvpn.ui.home
++
++import android.content.Context
++import androidx.compose.foundation.layout.Arrangement
++import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.rememberScrollState
++import androidx.compose.foundation.verticalScroll
++import androidx.compose.material3.AlertDialog
++import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.Text
++import androidx.compose.material3.TextButton
++import androidx.compose.runtime.Composable
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.platform.LocalContext
++import androidx.compose.ui.res.stringResource
++import androidx.compose.ui.unit.dp
++import androidx.compose.ui.window.DialogProperties
++import androidx.core.content.edit
++import com.example.zuzuvpn.BuildConfig
++import com.example.zuzuvpn.R
++import com.example.zuzuvpn.ui.components.openExternalPage
++import com.example.zuzuvpn.ui.theme.ZuzuColors
++
++/**
++ * Remembers that the user agreed to the VPN disclosure (Google Play VpnService policy: prominent
++ * disclosure with an affirmative action before the system VPN permission dialog). Stored per install;
++ * bump [KEY] when the disclosure text changes materially so it is shown again.
++ */
++class VpnDisclosureStore(context: Context) {
++    private val prefs = context.applicationContext.getSharedPreferences("zuzu_consent", Context.MODE_PRIVATE)
++
++    val accepted: Boolean get() = prefs.getBoolean(KEY, false)
++
++    fun accept() = prefs.edit { putBoolean(KEY, true) }
++
++    private companion object {
++        const val KEY = "vpn_disclosure_v1_accepted"
++    }
++}
++
++/**
++ * The VPN disclosure. It explains only why the app needs VpnService and what happens to traffic, as
++ * required for this disclosure (no other data-collection notices are mixed in). It cannot be dismissed
++ * by tapping outside: the user must choose "Agree and continue" or "Not now".
++ */
++@Composable
++fun VpnDisclosureDialog(onAgree: () -> Unit, onDecline: () -> Unit) {
++    val context = LocalContext.current
++    val privacyPolicyUrl = BuildConfig.PRIVACY_POLICY_URL
++    AlertDialog(
++        onDismissRequest = {},
++        properties = DialogProperties(dismissOnBackPress = false, dismissOnClickOutside = false),
++        title = { Text(stringResource(R.string.vpn_disclosure_title)) },
++        text = {
++            Column(
++                modifier = Modifier.verticalScroll(rememberScrollState()),
++                verticalArrangement = Arrangement.spacedBy(10.dp),
++            ) {
++                listOf(
++                    R.string.vpn_disclosure_vpnservice,
++                    R.string.vpn_disclosure_encryption,
++                    R.string.vpn_disclosure_check,
++                    R.string.vpn_disclosure_logging,
++                    R.string.vpn_disclosure_next,
++                ).forEach { Text(stringResource(it), style = MaterialTheme.typography.bodyMedium) }
++                if (privacyPolicyUrl.isNotBlank()) {
++                    TextButton(onClick = { openExternalPage(context, privacyPolicyUrl) }) {
++                        Text(stringResource(R.string.vpn_disclosure_privacy_policy), color = ZuzuColors.ElectricBlueBright)
++                    }
++                }
++            }
++        },
++        confirmButton = { TextButton(onClick = onAgree) { Text(stringResource(R.string.vpn_disclosure_agree)) } },
++        dismissButton = { TextButton(onClick = onDecline) { Text(stringResource(R.string.vpn_disclosure_decline)) } },
++        containerColor = ZuzuColors.NavyRaised,
++    )
++}
+diff --git a/app/src/main/kotlin/com/example/zuzuvpn/ui/settings/SettingsScreen.kt b/app/src/main/kotlin/com/example/zuzuvpn/ui/settings/SettingsScreen.kt
+index 0dfd041..3597642 100644
+--- a/app/src/main/kotlin/com/example/zuzuvpn/ui/settings/SettingsScreen.kt
++++ b/app/src/main/kotlin/com/example/zuzuvpn/ui/settings/SettingsScreen.kt
+@@ -20,13 +20,18 @@ import androidx.compose.foundation.layout.padding
+ import androidx.compose.foundation.layout.widthIn
+ import androidx.compose.foundation.rememberScrollState
+ import androidx.compose.foundation.verticalScroll
++import androidx.compose.material3.AlertDialog
+ import androidx.compose.material3.Card
+ import androidx.compose.material3.CardDefaults
+ import androidx.compose.material3.HorizontalDivider
+ import androidx.compose.material3.Icon
+ import androidx.compose.material3.MaterialTheme
+ import androidx.compose.material3.Text
++import androidx.compose.material3.TextButton
+ import androidx.compose.runtime.Composable
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.saveable.rememberSaveable
++import androidx.compose.runtime.setValue
+ import androidx.compose.ui.Alignment
+ import androidx.compose.ui.Modifier
+ import androidx.compose.ui.platform.LocalContext
+@@ -36,6 +41,7 @@ import androidx.compose.ui.semantics.Role
+ import androidx.compose.ui.unit.dp
+ import com.example.zuzuvpn.BuildConfig
+ import com.example.zuzuvpn.R
++import com.example.zuzuvpn.ui.components.openExternalPage
+ import com.example.zuzuvpn.ui.theme.ZuzuColors
+ 
+ /**
+@@ -82,6 +88,15 @@ fun SettingsScreen(
+             }
+ 
+             SettingsSection(stringResource(R.string.settings_section_legal)) {
++                // URL from the build configuration (zuzuPrivacyPolicyUrl); release builds require it.
++                LinkRow(
++                    title = stringResource(R.string.settings_privacy_policy),
++                    summary = stringResource(
++                        if (BuildConfig.PRIVACY_POLICY_URL.isBlank()) R.string.settings_link_not_configured else R.string.settings_privacy_policy_summary,
++                    ),
++                    onClick = { openExternalPage(context, BuildConfig.PRIVACY_POLICY_URL) },
++                )
++                HorizontalDivider(color = ZuzuColors.NavyHigh)
+                 LinkRow(
+                     title = stringResource(R.string.settings_licenses),
+                     summary = stringResource(R.string.settings_licenses_summary),
+@@ -94,11 +109,23 @@ fun SettingsScreen(
+     }
+ }
+ 
+-/** Signed out: opens sign-in. Signed in: shows the e-mail and offers sign out (deletes this device's keys). */
++/**
++ * Signed out: opens sign-in. Signed in: shows the e-mail and offers sign out (deletes this device's
++ * keys) and account deletion.
++ *
++ * Account deletion: the Control Plane app API has no deletion endpoint yet, so the app links to the
++ * account-deletion web page (zuzuAccountDeletionUrl) after a confirmation step, which Google Play
++ * accepts as the in-app path. Nothing is deleted or signed out locally here: when the backend deletes
++ * the account it revokes the devices, and the next API call ends this session (DEVICE_REVOKED /
++ * ACCOUNT_DISABLED, handled by AccountManager).
++ */
+ @Composable
+ private fun AccountSection(onOpenAccount: () -> Unit, viewModel: AccountViewModel = viewModel()) {
+     val state by viewModel.state.collectAsStateWithLifecycle()
+     val form by viewModel.formState.collectAsStateWithLifecycle()
++    val context = LocalContext.current
++    var confirmDelete by rememberSaveable { mutableStateOf(false) }
++    val deletionUrl = BuildConfig.ACCOUNT_DELETION_URL
+     SettingsSection(stringResource(R.string.settings_section_account)) {
+         when (val s = state) {
+             is AccountState.SignedIn -> {
+@@ -109,6 +136,12 @@ private fun AccountSection(onOpenAccount: () -> Unit, viewModel: AccountViewMode
+                     summary = stringResource(R.string.account_sign_out_summary),
+                     onClick = { if (!form.busy) viewModel.signOut() },
+                 )
++                HorizontalDivider(color = ZuzuColors.NavyHigh)
++                LinkRow(
++                    title = stringResource(R.string.account_delete),
++                    summary = stringResource(if (deletionUrl.isBlank()) R.string.settings_link_not_configured else R.string.account_delete_summary),
++                    onClick = { if (deletionUrl.isNotBlank()) confirmDelete = true },
++                )
+             }
+             AccountState.Loading -> SettingsRow(stringResource(R.string.settings_section_account), stringResource(R.string.account_working))
+             is AccountState.SignedOut -> LinkRow(
+@@ -118,6 +151,22 @@ private fun AccountSection(onOpenAccount: () -> Unit, viewModel: AccountViewMode
+             )
+         }
+     }
++
++    if (confirmDelete) {
++        AlertDialog(
++            onDismissRequest = { confirmDelete = false },
++            title = { Text(stringResource(R.string.account_delete_title)) },
++            text = { Text(stringResource(R.string.account_delete_body)) },
++            confirmButton = {
++                TextButton(onClick = {
++                    confirmDelete = false
++                    openExternalPage(context, deletionUrl)
++                }) { Text(stringResource(R.string.account_delete_continue), color = ZuzuColors.Danger) }
++            },
++            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text(stringResource(R.string.account_delete_cancel)) } },
++            containerColor = ZuzuColors.NavyRaised,
++        )
++    }
+ }
+ 
+ /** Opens Android's notification settings for this app (the ongoing VPN notification lives there). */
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 1b96921..10a49e8 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -56,6 +56,10 @@
+     <string name="settings_app_id">Application ID</string>
+     <string name="settings_licenses">Open-source licenses</string>
+     <string name="settings_licenses_summary">WireGuard, wireguard-go, shadowsocks-rust, hev-socks5-tunnel, Rust crates, AndroidX and Kotlin notices</string>
++    <string name="settings_privacy_policy">Privacy policy</string>
++    <string name="settings_privacy_policy_summary">How Zuzu handles your data</string>
++    <string name="settings_link_not_configured">Not available in this build yet</string>
++    <string name="settings_link_open_failed">No app on this device can open the link.</string>
+     <string name="licenses_title">Open-source licenses</string>
+     <string name="licenses_loading">Loading licenses…</string>
+     <string name="licenses_error">Could not read license notices.</string>
+@@ -110,6 +114,13 @@
+     <string name="account_create">Create account</string>
+     <string name="account_sign_out">Sign out</string>
+     <string name="account_sign_out_summary">Signs this device out and deletes its keys</string>
++    <!-- Account deletion: the app links to the account-deletion web page (zuzuAccountDeletionUrl). -->
++    <string name="account_delete">Delete account</string>
++    <string name="account_delete_summary">Permanently delete your Zuzu account</string>
++    <string name="account_delete_title">Delete your Zuzu account?</string>
++    <string name="account_delete_body">Deleting your account is permanent and cannot be undone. You will continue on Zuzu\'s website, where you confirm the deletion.</string>
++    <string name="account_delete_continue">Continue</string>
++    <string name="account_delete_cancel">Cancel</string>
+     <string name="account_title_sign_in">Sign in to Zuzu</string>
+     <string name="account_title_create">Create your Zuzu account</string>
+     <string name="account_email">E-mail</string>
+@@ -167,5 +178,21 @@
+         <item quantity="other">%1$d servers</item>
+     </plurals>
+ 
++    <!--
++      VPN disclosure, shown once before Android's VPN permission dialog (Google Play VpnService policy).
++      Each statement is backed by the app's code (see the Phase A report). REVIEW before release:
++      vpn_disclosure_logging defers to the privacy policy because server-side logging has not been
++      verified from source; replace it only with statements Zuzu has confirmed.
++    -->
++    <string name="vpn_disclosure_title">Before you connect</string>
++    <string name="vpn_disclosure_vpnservice">Zuzu VPN uses Android\'s VPN service (VpnService) to create a VPN connection. While it is on, your device\'s internet traffic is routed through the Zuzu server you selected.</string>
++    <string name="vpn_disclosure_encryption">Traffic between this device and the Zuzu server is encrypted with Shadowsocks. From the server it continues to the websites and services you use as ordinary internet traffic.</string>
++    <string name="vpn_disclosure_check">To confirm that the connection works, the app sends a test request through the VPN to Google (gstatic.com) and Cloudflare (cloudflare.com).</string>
++    <string name="vpn_disclosure_logging">What Zuzu\'s servers record about connections is described in the privacy policy.</string>
++    <string name="vpn_disclosure_next">If you agree, Android will ask you next to allow the VPN connection.</string>
++    <string name="vpn_disclosure_agree">Agree and continue</string>
++    <string name="vpn_disclosure_decline">Not now</string>
++    <string name="vpn_disclosure_privacy_policy">Read the privacy policy</string>
++
+     <string name="mascot_cd">Zuzu the rabbit</string>
+ </resources>
+diff --git a/app/src/test/kotlin/com/example/zuzuvpn/data/controlplane/ControlPlaneDirectoryTest.kt b/app/src/test/kotlin/com/example/zuzuvpn/data/controlplane/ControlPlaneDirectoryTest.kt
+index 06f4a57..f2b0bba 100644
+--- a/app/src/test/kotlin/com/example/zuzuvpn/data/controlplane/ControlPlaneDirectoryTest.kt
++++ b/app/src/test/kotlin/com/example/zuzuvpn/data/controlplane/ControlPlaneDirectoryTest.kt
+@@ -175,6 +175,22 @@ class ControlPlaneServerDataSourceTest {
+         assertTrue(http.requested.all { it.startsWith("https://api.gorabbit.net/api/v1/") })
+     }
+ 
++    @Test
++    fun `servers with an unsupported protocol never reach Locations`() = runBlocking {
++        val body = page(
++            serverJson("ss", "Paris"),
++            serverJson("wg", "Frankfurt", "DE", "Germany", "Frankfurt", protocol = "wireguard"),
++        )
++        val src = source(FakeHttp(mapOf(serversUrl to ok(body), endpoints.countries to ok(COUNTRIES))))
++        src.refresh()
++        val dir = src.directory.value as ServerDirectory.Available
++        assertEquals(listOf("ss"), dir.servers.map { it.id })
++        assertTrue(dir.servers.all { it.protocol == VpnProtocol.Shadowsocks })
++        val ui = LocationsUiState.from(dir, "", null)
++        assertEquals(listOf("France"), ui.countries.map { it.country })
++        assertEquals(ConnectAction.NoLocation, ConnectAction.decide(VpnState.Disconnected, dir, ServerCatalog.selected(dir, "wg")))
++    }
++
+     @Test
+     fun `an empty directory is available but empty`() = runBlocking {
+         val src = source(FakeHttp(mapOf(serversUrl to ok(page()), endpoints.countries to ok("[]"))))
+diff --git a/gradle.properties b/gradle.properties
+index 3136f17..6e2fb83 100644
+--- a/gradle.properties
++++ b/gradle.properties
+@@ -3,12 +3,19 @@ wireguardVersionName=1.0.20260315
+ wireguardPackageName=com.wireguard.android
+ 
+ # --- Zuzu VPN (:app) ---
+-# TEMPORARY development application ID. Replace before the first Google Play upload
+-# (an applicationId can never change once published). After changing it, run ./gradlew :tunnel:clean
+-# so libwg-go.so is rebuilt with the new native paths.
+-appPackageName=com.example.zuzuvpn
++# Permanent Google Play application ID (approved). It can never change once published.
++# Debug builds use "<appPackageName>.debug". :tunnel (debug builds only) compiles this name into
++# libwg-go.so, so after changing it run ./gradlew :tunnel:clean.
++appPackageName=net.gorabbit.zuzu
+ appVersionCode=1
+-appVersionName=0.1.0-dev
++# Debug builds append "-debug" (app/build.gradle.kts), e.g. 1.0.0-debug.
++appVersionName=1.0.0
++
++# Public HTTPS pages required for Google Play. Leave empty until the final URLs exist: debug builds
++# then show "not configured", and release packaging (assembleRelease / bundleRelease) stops with an
++# error. Can also be passed as -PzuzuPrivacyPolicyUrl=https://... on the command line.
++zuzuPrivacyPolicyUrl=
++zuzuAccountDeletionUrl=
+ 
+ # When configured, Gradle will run in incubating parallel mode.
+ # This option should only be used with decoupled projects. More details, visit
