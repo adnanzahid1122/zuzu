@@ -1,0 +1,83 @@
+diff --git a/app/src/main/kotlin/com/example/zuzuvpn/ui/account/AccountScreen.kt b/app/src/main/kotlin/com/example/zuzuvpn/ui/account/AccountScreen.kt
+index 54a58ae..ae4a774 100644
+--- a/app/src/main/kotlin/com/example/zuzuvpn/ui/account/AccountScreen.kt
++++ b/app/src/main/kotlin/com/example/zuzuvpn/ui/account/AccountScreen.kt
+@@ -32,6 +32,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
+ import androidx.compose.runtime.setValue
+ import androidx.compose.ui.Alignment
+ import androidx.compose.ui.Modifier
++import androidx.compose.ui.platform.LocalUriHandler
+ import androidx.compose.ui.res.painterResource
+ import androidx.compose.ui.res.pluralStringResource
+ import androidx.compose.ui.res.stringResource
+@@ -41,6 +42,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
+ import androidx.compose.ui.unit.dp
+ import androidx.lifecycle.compose.collectAsStateWithLifecycle
+ import androidx.lifecycle.viewmodel.compose.viewModel
++import com.example.zuzuvpn.BuildConfig
+ import com.example.zuzuvpn.R
+ import com.example.zuzuvpn.delivery.AccountState
+ import com.example.zuzuvpn.delivery.EmailVerificationOutcome
+@@ -125,6 +127,7 @@ fun AccountScreen(onBack: () -> Unit, viewModel: AccountViewModel = viewModel())
+             ) {
+                 Text(stringResource(if (form.busy) R.string.account_working else if (register) R.string.account_create else R.string.account_sign_in))
+             }
++            if (!register) ForgotPasswordButton(enabled = !form.busy)
+             TextButton(onClick = { register = !register }, enabled = !form.busy) {
+                 Text(stringResource(if (register) R.string.account_switch_to_sign_in else R.string.account_switch_to_create), color = ZuzuColors.ElectricBlueBright)
+             }
+@@ -222,7 +225,17 @@ private fun PendingContent(stage: AccountStage.VerificationPending, form: Accoun
+         null -> null
+     }
+     notice?.let { Text(stringResource(it), color = ZuzuColors.Warning, style = MaterialTheme.typography.bodyMedium) }
+-    form.error?.let { Text(stringResource(errorText(it)), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium) }
++    // After "Create account", a wrong password on sign-in means the address most likely already had an
++    // account (registration answers the same either way and never changes an existing password).
++    val existingAccount = !stage.afterSignIn && form.error == "INVALID_CREDENTIALS"
++    form.error?.let {
++        Text(
++            stringResource(if (existingAccount) R.string.account_verify_existing_account else errorText(it)),
++            color = MaterialTheme.colorScheme.error,
++            style = MaterialTheme.typography.bodyMedium,
++        )
++    }
++    if (existingAccount) ForgotPasswordButton(enabled = !form.busy)
+ 
+     Button(
+         onClick = viewModel::continueAfterConfirming,
+@@ -268,6 +281,18 @@ private fun PendingContent(stage: AccountStage.VerificationPending, form: Accoun
+     }
+ }
+ 
++/** Opens the website's "reset your password" page (it e-mails a reset link). */
++@Composable
++private fun ForgotPasswordButton(enabled: Boolean) {
++    val uriHandler = LocalUriHandler.current
++    TextButton(
++        onClick = { runCatching { uriHandler.openUri("${BuildConfig.WEB_BASE_URL}/reset-password") } },
++        enabled = enabled,
++    ) {
++        Text(stringResource(R.string.account_forgot_password), color = ZuzuColors.ElectricBlueBright)
++    }
++}
++
+ @Composable
+ private fun ResultContent(outcome: EmailVerificationOutcome, form: AccountFormState, viewModel: AccountViewModel) {
+     val body = when (outcome) {
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index a999b02..b3bb8bf 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -136,8 +136,10 @@
+ 
+     <!-- Account: e-mail verification -->
+     <string name="account_verify_title">Confirm your e-mail</string>
+-    <string name="account_verify_sent_body">We sent a confirmation link to %1$s. Open it on this phone to finish creating your account, then sign in.</string>
+-    <string name="account_verify_sent_body_no_email">We sent you a confirmation link. Open it on this phone to finish creating your account, then sign in.</string>
++    <string name="account_verify_sent_body">We sent an e-mail to %1$s. If this is a new account, open the confirmation link in it on this phone, then sign in. If this address already has an account, the e-mail explains how to sign in instead.</string>
++    <string name="account_verify_sent_body_no_email">We sent you an e-mail. If this is a new account, open the confirmation link in it on this phone, then sign in. If this address already has an account, the e-mail explains how to sign in instead.</string>
++    <string name="account_verify_existing_account">This e-mail address probably already has an account with a different password. Sign in with that password, or reset it.</string>
++    <string name="account_forgot_password">Forgot password?</string>
+     <string name="account_verify_required_body">Your e-mail address %1$s is not confirmed yet. We sent you a new confirmation link. Open it on this phone, then sign in.</string>
+     <string name="account_verify_spam_hint">Can\'t find it? Check your spam folder. The link works once and expires.</string>
+     <string name="account_verify_continue">I\'ve confirmed it, sign in</string>
